@@ -1031,69 +1031,90 @@ int main()
         postCapture(48000, 96000, status, mode);
         CHECK(status == 200 && mode == "capture_armed");
         pumpTransport(0, 120000, 0.3f);
-        // Pump message thread to drain finalized Region 1 capture.
-        waitOnMessageThread([&]() {
-            std::atomic<bool> ok{false};
-            std::atomic<bool> done{false};
-            std::thread t([&]() {
+        // Poll from one worker thread while the message thread dispatches without nesting.
+        {
+            std::atomic<bool> gotRegion1{false};
+            std::atomic<bool> stopPoll{false};
+            std::thread pollThread([&]() {
                 httplib::Client cli("127.0.0.1", port);
-                cli.set_connection_timeout(5, 0);
-                cli.set_read_timeout(5, 0);
-                auto st = cli.Get("/state");
-                if (st && st->status == 200)
+                cli.set_connection_timeout(2, 0);
+                cli.set_read_timeout(2, 0);
+                while (!stopPoll.load(std::memory_order_acquire))
                 {
-                    const auto j = parseJson(st->body);
-                    const auto crVar = j.getProperty("capture_regions", juce::var());
-                    const auto* arr = crVar.getArray();
-                    ok.store(arr != nullptr && arr->size() == 1 &&
-                             static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1)) == 48000 &&
-                             static_cast<juce::int64>(arr->getReference(0).getProperty("end_sample", -1)) == 96000);
+                    auto st = cli.Get("/state");
+                    if (st && st->status == 200)
+                    {
+                        const auto j = parseJson(st->body);
+                        const auto crVar = j.getProperty("capture_regions", juce::var());
+                        const auto* arr = crVar.getArray();
+                        if (arr != nullptr && arr->size() == 1 &&
+                            static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1)) == 48000 &&
+                            static_cast<juce::int64>(arr->getReference(0).getProperty("end_sample", -1)) == 96000)
+                        {
+                            gotRegion1.store(true, std::memory_order_release);
+                            return;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
-                done.store(true);
             });
-            waitOnMessageThread([&]() { return done.load(); }, 10000);
-            t.join();
-            return ok.load();
-        }, 5000);
+            waitOnMessageThread([&]() { return gotRegion1.load(std::memory_order_acquire); }, 5000);
+            stopPoll.store(true, std::memory_order_release);
+            pollThread.join();
+            CHECK(gotRegion1.load());
+        }
 
         // 2. Arm Region 2 [480000, 528000) and play [460000, 550000)
         postCapture(480000, 528000, status, mode);
         CHECK(status == 200 && mode == "capture_armed");
         pumpTransport(460000, 550000, 0.5f);
 
-        int regionCount = 0;
-        juce::int64 r1Start = -1, r1End = -1, r2Start = -1, r2End = -1;
-        waitOnMessageThread([&]() {
-            std::atomic<bool> done{false};
-            std::thread t([&]() {
+        std::atomic<int> regionCount{0};
+        std::atomic<juce::int64> r1Start{-1}, r1End{-1}, r2Start{-1}, r2End{-1};
+        {
+            std::atomic<bool> gotTwo{false};
+            std::atomic<bool> stopPoll{false};
+            std::thread pollThread([&]() {
                 httplib::Client cli("127.0.0.1", port);
-                cli.set_connection_timeout(5, 0);
-                cli.set_read_timeout(5, 0);
-                auto st = cli.Get("/state");
-                if (st && st->status == 200)
+                cli.set_connection_timeout(2, 0);
+                cli.set_read_timeout(2, 0);
+                while (!stopPoll.load(std::memory_order_acquire))
                 {
-                    const auto j = parseJson(st->body);
-                    regionCount = static_cast<int>(j.getProperty("region_count", 0));
-                    const auto crVar = j.getProperty("capture_regions", juce::var());
-                    const auto* arr = crVar.getArray();
-                    if (arr != nullptr && arr->size() == 2)
+                    auto st = cli.Get("/state");
+                    if (st && st->status == 200)
                     {
-                        r1Start = static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1));
-                        r1End = static_cast<juce::int64>(arr->getReference(0).getProperty("end_sample", -1));
-                        r2Start = static_cast<juce::int64>(arr->getReference(1).getProperty("start_sample", -1));
-                        r2End = static_cast<juce::int64>(arr->getReference(1).getProperty("end_sample", -1));
+                        const auto j = parseJson(st->body);
+                        const int rc = static_cast<int>(j.getProperty("region_count", 0));
+                        regionCount.store(rc, std::memory_order_release);
+                        const auto crVar = j.getProperty("capture_regions", juce::var());
+                        const auto* arr = crVar.getArray();
+                        if (arr != nullptr && arr->size() == 2)
+                        {
+                            const auto s1 = static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1));
+                            const auto e1 = static_cast<juce::int64>(arr->getReference(0).getProperty("end_sample", -1));
+                            const auto s2 = static_cast<juce::int64>(arr->getReference(1).getProperty("start_sample", -1));
+                            const auto e2 = static_cast<juce::int64>(arr->getReference(1).getProperty("end_sample", -1));
+                            r1Start.store(s1, std::memory_order_release);
+                            r1End.store(e1, std::memory_order_release);
+                            r2Start.store(s2, std::memory_order_release);
+                            r2End.store(e2, std::memory_order_release);
+                            if (rc == 2 && s1 == 48000 && e1 == 96000 && s2 == 480000 && e2 == 528000)
+                            {
+                                gotTwo.store(true, std::memory_order_release);
+                                return;
+                            }
+                        }
                     }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
-                done.store(true);
             });
-            waitOnMessageThread([&]() { return done.load(); }, 10000);
-            t.join();
-            return regionCount == 2 && r1Start == 48000 && r1End == 96000 &&
-                   r2Start == 480000 && r2End == 528000;
-        }, 5000);
-        CHECK(regionCount == 2);
-        CHECK(r1Start == 48000 && r1End == 96000);
-        CHECK(r2Start == 480000 && r2End == 528000);
+            waitOnMessageThread([&]() { return gotTwo.load(std::memory_order_acquire); }, 5000);
+            stopPoll.store(true, std::memory_order_release);
+            pollThread.join();
+        }
+        CHECK(regionCount.load() == 2);
+        CHECK(r1Start.load() == 48000 && r1End.load() == 96000);
+        CHECK(r2Start.load() == 480000 && r2End.load() == 528000);
 
         // 3. Verify sparse playback: dry passthrough in gap [200000, 200512), captured signal in Region 1 & Region 2
         {
@@ -1291,6 +1312,20 @@ int main()
             badTakeProc->prepareToPlay(48000.0, 512);
             badTakeProc->setStateInformation(badTakeState.getData(), static_cast<int>(badTakeState.getSize()));
             CHECK(!badTakeProc->isCaptureArmed());
+        }
+
+        // H2: sparse region at 14h (> INT_MAX samples @ 48 kHz) does not overflow or OOM on analysis request.
+        {
+            const std::int64_t offset14h = 14LL * 3600LL * 48000LL;
+            CHECK(proc->startCaptureRange(offset14h, offset14h + 2048));
+            pumpTransport(offset14h, offset14h + 2560, 0.3f);
+            waitOnMessageThread([&]() { return !proc->isCaptureArmed(); }, 5000);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+            int h2Status = 0;
+            juce::String h2Mode;
+            postCapture(offset14h, offset14h + 2048, h2Status, h2Mode);
+            CHECK(h2Status == 200 && h2Mode == "reanalysis_triggered");
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
         }
 
         // Real negative pre-roll (-256) oversized block crossing sample 0 (M5 regression).

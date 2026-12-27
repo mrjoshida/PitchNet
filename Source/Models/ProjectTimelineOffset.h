@@ -4,6 +4,8 @@
 #include "../Utils/Constants.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <vector>
 
 // Non-ARA captures are stored in absolute host-timeline coordinates: sample 0
@@ -30,14 +32,39 @@ inline bool repadProjectToTimelineOffset(Project &project,
 
   const double newOffsetSeconds = std::max(0.0, timelineOffsetSeconds);
   const double oldOffsetSeconds = std::max(0.0, audioData.timelineOffsetSeconds);
+  if (!std::isfinite(timelineOffsetSeconds) ||
+      !std::isfinite(audioData.timelineOffsetSeconds))
+    return false;
   if (std::abs(newOffsetSeconds - oldOffsetSeconds) < 0.000001)
     return false;
 
+  constexpr std::int64_t kMaxContiguousTimelineSamples = 86400000LL; // ~30 min @ 48 kHz
   const int sampleRate = audioData.sampleRate;
-  const int oldOffsetSamples = std::max(
-      0, static_cast<int>(std::llround(oldOffsetSeconds * sampleRate)));
-  const int newOffsetSamples = std::max(
-      0, static_cast<int>(std::llround(newOffsetSeconds * sampleRate)));
+  const double oldOffsetSamplesD = oldOffsetSeconds * static_cast<double>(sampleRate);
+  const double newOffsetSamplesD = newOffsetSeconds * static_cast<double>(sampleRate);
+  if (!std::isfinite(oldOffsetSamplesD) || !std::isfinite(newOffsetSamplesD) ||
+      newOffsetSamplesD < 0.0 ||
+      newOffsetSamplesD > static_cast<double>(kMaxContiguousTimelineSamples))
+    return false;
+  const std::int64_t oldOffsetSamples64 =
+      std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(oldOffsetSamplesD)));
+  const std::int64_t newOffsetSamples64 =
+      std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(newOffsetSamplesD)));
+  const auto fitsCeiling = [&](const juce::AudioBuffer<float> &buf) {
+    const std::int64_t oldSamples = buf.getNumSamples();
+    if (oldSamples <= 0)
+      return true;
+    const std::int64_t contentStart = std::min(oldOffsetSamples64, oldSamples);
+    const std::int64_t contentSamples = oldSamples - contentStart;
+    return contentSamples <= kMaxContiguousTimelineSamples - newOffsetSamples64;
+  };
+  if (newOffsetSamples64 > kMaxContiguousTimelineSamples ||
+      !fitsCeiling(audioData.waveform) ||
+      !fitsCeiling(audioData.originalWaveform))
+    return false;
+  const int oldOffsetSamples = static_cast<int>(
+      std::min<std::int64_t>(oldOffsetSamples64, std::numeric_limits<int>::max()));
+  const int newOffsetSamples = static_cast<int>(newOffsetSamples64);
   const int oldOffsetFrames = std::max(
       0, static_cast<int>(std::llround(oldOffsetSeconds * sampleRate /
                                        static_cast<double>(HOP_SIZE))));

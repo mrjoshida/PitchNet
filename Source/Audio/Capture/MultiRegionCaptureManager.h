@@ -232,6 +232,7 @@ private:
     {
         std::atomic<int> playbackInFlight{0};
         std::atomic<int> captureInFlight{0};
+        std::atomic<bool> preparing{false};
         std::atomic<const SparsePlaybackTimeline*> activePlaybackPtr{nullptr};
         std::int64_t playbackReadPosition = 0;
         bool playbackReadPositionValid = false;
@@ -288,7 +289,8 @@ private:
                              bool markDirty,
                              bool allowShortDrop = false);
     std::int64_t computeTotalSamplesLocked() const noexcept;
-    void writeToFifoAudioThread(const juce::AudioBuffer<float>& input,
+    void writeToFifoAudioThread(AudioRuntimeControl& rt,
+                                const juce::AudioBuffer<float>& input,
                                 int srcOffset,
                                 int numSamples,
                                 std::int64_t hostStartSample,
@@ -319,7 +321,6 @@ private:
 
     // Lock-free playback snapshot publication with safe deferred reclamation.
     mutable std::mutex publishMutex;
-    std::atomic<bool> preparing{false};
     std::atomic<std::uint64_t> snapshotEpoch{0};
     std::uint64_t publishedSnapshotEpoch = 0;
     std::shared_ptr<const SparsePlaybackTimeline> currentSnapshot;

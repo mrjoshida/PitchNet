@@ -814,6 +814,81 @@ void round7BudgetSlackShortDropGenBoundsAndDeserializeDisarm()
     }
 }
 
+void round8PrepareRaceGenZeroAndMaxRegionCap()
+{
+    // H1/M1: concurrent prepare() vs processCaptureBlock() / processPlaybackBlock() stress test.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(48000.0, 2, 128, 60, 1.0));
+        CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(2, 256, 0.3f), 48000.0, false));
+        mgr.publishPlaybackSnapshot(48000.0);
+        mgr.armCapture();
+        std::atomic<bool> stop{false};
+        std::thread audio([&]() {
+            auto in = makeConstantBlock(2, 64, 0.2f);
+            juce::AudioBuffer<float> out(2, 64);
+            juce::AudioPlayHead::PositionInfo pos;
+            pos.setIsPlaying(true);
+            std::int64_t sample = 0;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                pos.setTimeInSamples(sample);
+                mgr.processCaptureBlock(in, true, sample);
+                mgr.processPlaybackBlock(in, out, &pos);
+                sample += 64;
+            }
+        });
+        for (int i = 0; i < 30; ++i)
+        {
+            const double sr = (i % 2 == 0) ? 44100.0 : 48000.0;
+            mgr.prepare(sr, 2, 128, 60, 1.0);
+            mgr.armCapture();
+        }
+        stop.store(true, std::memory_order_release);
+        audio.join();
+    }
+
+    // L3: deserializeRegions() rejects genRaw == 0.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        mgr.prepare(8000.0, 1, 64, 60, 1.0);
+        juce::MemoryBlock badGen0;
+        {
+            juce::MemoryOutputStream out(badGen0, false);
+            out.writeInt(static_cast<int>(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureMagic));
+            out.writeInt(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureVersion);
+            out.writeInt(1);
+            out.writeInt64(0);
+            out.writeDouble(8000.0);
+            out.writeInt(1);
+            out.writeInt(16);
+            out.writeBool(false);
+            out.writeInt64(0); // invalid sentinel generation
+            out.writeBool(false);
+            out.writeInt(0);
+            for (int i = 0; i < 16; ++i)
+                out.writeFloat(0.1f);
+        }
+        juce::MemoryInputStream in(badGen0, false);
+        CHECK(!mgr.deserializeRegions(in));
+        CHECK(mgr.getRegionCount() == 0);
+    }
+
+    // L1: disjoint insert past kMaxSerializedRegions (4096) returns false and increments droppedBlocks.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        mgr.prepare(8000.0, 1, 64, 60, 1.0);
+        auto oneSample = makeConstantBlock(1, 1, 0.1f);
+        for (int i = 0; i < 4096; ++i)
+            CHECK(mgr.ingestRegionAudio(static_cast<std::int64_t>(i) * 10, oneSample, 8000.0, false));
+        CHECK(mgr.getRegionCount() == 4096);
+        const auto dropsBefore = mgr.getDroppedBlockCount();
+        CHECK(!mgr.ingestRegionAudio(409600, oneSample, 8000.0, false));
+        CHECK(mgr.getDroppedBlockCount() == dropsBefore + 1);
+        CHECK(mgr.getRegionCount() == 4096);
+    }
+}
+
 } // namespace
 
 int main()
@@ -838,6 +913,7 @@ int main()
     maxTotalCapturedSamplesBudgetRejection();
     currentAndDirtyChecksAndExtremeSampleGuards();
     round7BudgetSlackShortDropGenBoundsAndDeserializeDisarm();
+    round8PrepareRaceGenZeroAndMaxRegionCap();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

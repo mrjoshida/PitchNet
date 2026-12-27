@@ -418,6 +418,7 @@ private:
                          const juce::AudioPlayHead::PositionInfo &posInfo,
                          bool isRealtime);
   void disarmCaptureUi();
+  void stopCaptureLocked();
   void dispatchLiveCaptureUpdate();
   /** Not the audio thread: finish an in-progress take because the host
    *  deactivated the plug-in instead of sending a transport-stopped block. */
