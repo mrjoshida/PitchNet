@@ -1137,6 +1137,12 @@ int main()
             CHECK(bigBuf.getMagnitude(0, 512) > 0.5f);
             CHECK(bigBuf.getMagnitude(0, 512, 512) > 0.5f);
             gainParam->setValueNotifyingHost(gainParam->convertTo0to1(0.0f));
+
+            // Negative pre-roll oversized block crossing into sample 0 advances chunk 1 offset (M5).
+            playHead.samplePos = 48000 - 256;
+            bigBuf.clear();
+            proc->processBlock(bigBuf, midi);
+            CHECK(bigBuf.getMagnitude(0, 512, 512) > 0.15f);
         }
 
         // 3b. Verify dryWet=50% across sparse region + gap and GET /notes shape.
@@ -1195,6 +1201,21 @@ int main()
         proc->prepareToPlay(48000.0, 512);
         CHECK(proc->isCaptureArmed());
         proc->stopCapture();
+
+        // Real negative pre-roll (-256) oversized block crossing sample 0 (M5 regression).
+        CHECK(proc->startCaptureRange(0, 2048));
+        pumpTransport(0, 2560, 0.4f);
+        waitOnMessageThread([&]() { return !proc->isCaptureArmed(); }, 5000);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+        {
+            juce::AudioBuffer<float> negBuf(2, 1024);
+            juce::MidiBuffer negMidi;
+            negBuf.clear();
+            playHead.playing = true;
+            playHead.samplePos = -256;
+            proc->processBlock(negBuf, negMidi);
+            CHECK(negBuf.getMagnitude(0, 512, 512) > 0.15f);
+        }
         proc.reset();
 
         // 6. Existing-project fallback at 48 kHz must NOT double-scale start_sample (H1 regression).

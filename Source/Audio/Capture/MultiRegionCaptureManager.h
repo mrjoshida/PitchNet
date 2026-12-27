@@ -115,7 +115,8 @@ public:
     ~MultiRegionCaptureManager();
 
     // Lifecycle setup (message/host lifecycle thread; not concurrent with processBlock).
-    void prepare(double sampleRate,
+    // Returns false without modifying state if sampleRate is invalid or audio stays busy past timeout.
+    bool prepare(double sampleRate,
                  int numChannels,
                  int maxBlockSize,
                  int maxCaptureSeconds = kDefaultMaxCaptureSeconds,
@@ -298,6 +299,8 @@ private:
 
     // Lock-free playback snapshot publication with safe deferred reclamation.
     mutable std::mutex publishMutex;
+    std::atomic<std::uint64_t> snapshotEpoch{0};
+    std::uint64_t publishedSnapshotEpoch = 0;
     std::shared_ptr<const SparsePlaybackTimeline> currentSnapshot;
     std::vector<std::shared_ptr<const SparsePlaybackTimeline>> retiredSnapshots;
     std::atomic<const SparsePlaybackTimeline*> activePlaybackPtr{nullptr};

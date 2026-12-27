@@ -451,44 +451,49 @@ void PitchNetAudioProcessor::prepareToPlay(double sampleRate,
     ensureHeadlessAraBinding();
 #endif
 
-  // Non-ARA multi-region capture manager. Prepare first so playback is idle
-  // before resizing scratch buffers; preserve armed state (including targeted
-  // ranges, clamped on sample-rate upshift) across host prepareToPlay calls.
-  const bool wasArmed = isCaptureArmed();
-  const double prevCapRate = multiRegionCapture->getSampleRate();
-  const auto savedTargetRange =
-      wasArmed ? multiRegionCapture->getArmedTargetRange() : std::nullopt;
-  const int scratchChannels = std::max(
-      2, std::max(getMainBusNumInputChannels(), getMainBusNumOutputChannels()));
-  const int scratchSamples = std::max(64, samplesPerBlock);
-  multiRegionCapture->prepare(sampleRate, scratchChannels, scratchSamples,
-                              MAX_CAPTURE_SECONDS);
-  capturePlaybackScratch.setSize(scratchChannels, scratchSamples);
-  capturePlaybackScratch.clear();
-  dryMixScratch.setSize(scratchChannels, scratchSamples);
-  dryMixScratch.clear();
-  if (wasArmed) {
-    if (savedTargetRange.has_value()) {
-      auto s0 = savedTargetRange->first;
-      auto s1 = savedTargetRange->second;
-      if (prevCapRate > 0.0 && sampleRate > 0.0 &&
-          !juce::approximatelyEqual(prevCapRate, sampleRate)) {
-        const double ratio = sampleRate / prevCapRate;
-        s0 = std::max<std::int64_t>(
-            0, static_cast<std::int64_t>(std::llround(static_cast<double>(s0) * ratio)));
-        s1 = std::max<std::int64_t>(
-            s0 + 1, static_cast<std::int64_t>(std::llround(static_cast<double>(s1) * ratio)));
-        const auto maxSpan = multiRegionCapture->getMaxTotalCapturedSamples();
-        const auto maxTimeline =
-            static_cast<std::int64_t>(std::llround(sampleRate * 3600.0 * 24.0));
-        if (maxSpan > 0 && s1 - s0 > maxSpan)
-          s1 = s0 + maxSpan;
-        if (maxTimeline > 0 && s1 > maxTimeline)
-          s1 = maxTimeline;
+  // Non-ARA multi-region capture manager. Hold captureControlLock and only
+  // resize scratch buffers / re-arm ranges when prepare() confirms audio idle.
+  {
+    const juce::ScopedLock cl(captureControlLock);
+    const bool wasArmed = isCaptureArmed();
+    const double prevCapRate = multiRegionCapture->getSampleRate();
+    const auto savedTargetRange =
+        wasArmed ? multiRegionCapture->getArmedTargetRange() : std::nullopt;
+    const int scratchChannels = std::max(
+        2, std::max(getMainBusNumInputChannels(), getMainBusNumOutputChannels()));
+    const int scratchSamples = std::max(64, samplesPerBlock);
+    if (multiRegionCapture->prepare(sampleRate, scratchChannels, scratchSamples,
+                                    MAX_CAPTURE_SECONDS)) {
+      capturePlaybackScratch.setSize(scratchChannels, scratchSamples);
+      capturePlaybackScratch.clear();
+      dryMixScratch.setSize(scratchChannels, scratchSamples);
+      dryMixScratch.clear();
+      if (wasArmed) {
+        if (savedTargetRange.has_value()) {
+          auto s0 = savedTargetRange->first;
+          auto s1 = savedTargetRange->second;
+          if (prevCapRate > 0.0 && sampleRate > 0.0 &&
+              !juce::approximatelyEqual(prevCapRate, sampleRate)) {
+            const double ratio = sampleRate / prevCapRate;
+            s0 = std::max<std::int64_t>(
+                0, static_cast<std::int64_t>(
+                       std::llround(static_cast<double>(s0) * ratio)));
+            s1 = std::max<std::int64_t>(
+                s0 + 1, static_cast<std::int64_t>(
+                            std::llround(static_cast<double>(s1) * ratio)));
+            const auto maxSpan = multiRegionCapture->getMaxTotalCapturedSamples();
+            const auto maxTimeline =
+                static_cast<std::int64_t>(std::llround(sampleRate * 3600.0 * 24.0));
+            if (maxSpan > 0 && s1 - s0 > maxSpan)
+              s1 = s0 + maxSpan;
+            if (maxTimeline > 0 && s1 > maxTimeline)
+              s1 = maxTimeline;
+          }
+          multiRegionCapture->armCaptureRange(s0, s1);
+        } else {
+          multiRegionCapture->armCapture();
+        }
       }
-      multiRegionCapture->armCaptureRange(s0, s1);
-    } else {
-      multiRegionCapture->armCapture();
     }
   }
   lastCaptureUiState = multiRegionCapture->getState();
@@ -949,8 +954,7 @@ void PitchNetAudioProcessor::processNonARAMode(
               chunkLen);
           auto chunkPosInfo = posInfo;
           if (auto s = posInfo.getTimeInSamples();
-              s && *s >= 0 &&
-              *s <= std::numeric_limits<juce::int64>::max() - offset)
+              s && *s <= std::numeric_limits<juce::int64>::max() - offset)
             chunkPosInfo.setTimeInSamples(*s + offset);
           if (auto sec = posInfo.getTimeInSeconds(); sec && hostRate > 0.0)
             chunkPosInfo.setTimeInSeconds(*sec +
@@ -1022,9 +1026,14 @@ void PitchNetAudioProcessor::processNonARAMode(
   std::optional<std::int64_t> captureHostPosition;
   if (auto samples = posInfo.getTimeInSamples())
     captureHostPosition = static_cast<std::int64_t>(*samples);
-  else if (auto seconds = posInfo.getTimeInSeconds())
-    captureHostPosition = static_cast<std::int64_t>(
-        std::llround(*seconds * getHostSampleRate()));
+  else if (auto seconds = posInfo.getTimeInSeconds()) {
+    const double sr = getHostSampleRate();
+    const double prod = *seconds * sr;
+    if (std::isfinite(prod) && prod >= -9007199254740992.0 &&
+        prod <= 9007199254740992.0) {
+      captureHostPosition = static_cast<std::int64_t>(std::llround(prod));
+    }
+  }
 
   multiRegionCapture->processCaptureBlock(buffer, hostIsPlaying,
                                           captureHostPosition);
@@ -1526,20 +1535,49 @@ void PitchNetAudioProcessor::enqueueDirtyCaptureRegions(
             std::move(dirty[i]), modeOverride, i == 0, batchId});
       }
     } else {
+      std::set<std::uint64_t> staleReplaceBatches;
       for (auto &item : dirty) {
-        dirtyRegionQueue.erase(
-            std::remove_if(
-                dirtyRegionQueue.begin(), dirtyRegionQueue.end(),
-                [&](const QueuedDirtyRegion &q) {
-                  const bool overlaps = q.item.startSample < item.endSample &&
-                                        q.item.endSample > item.startSample;
-                  const bool stale = !multiRegionCapture->isRegionCurrentAndDirty(
-                      q.item.startSample, q.item.generation);
-                  return overlaps || stale;
-                }),
-            dirtyRegionQueue.end());
-        dirtyRegionQueue.push_back(
-            QueuedDirtyRegion{std::move(item), modeOverride, false, 0});
+        bool inheritedReplace = false;
+        std::optional<AnalysisModeState> inheritedMode = modeOverride;
+        std::uint64_t inheritedBatchId = 0;
+
+        for (auto it = dirtyRegionQueue.begin(); it != dirtyRegionQueue.end();) {
+          const bool overlaps = it->item.startSample < item.endSample &&
+                                it->item.endSample > item.startSample;
+          const bool stale = !multiRegionCapture->isRegionCurrentAndDirty(
+              it->item.startSample, it->item.generation);
+          if (!overlaps && !stale) {
+            ++it;
+            continue;
+          }
+          if (overlaps && it->reanalyzeBatchId != 0) {
+            inheritedBatchId = it->reanalyzeBatchId;
+            if (!inheritedMode.has_value())
+              inheritedMode = it->modeOverride;
+            if (it->replaceWholeProject)
+              inheritedReplace = true;
+          } else if (stale && it->replaceWholeProject &&
+                     it->reanalyzeBatchId != 0) {
+            staleReplaceBatches.insert(it->reanalyzeBatchId);
+          }
+          it = dirtyRegionQueue.erase(it);
+        }
+
+        if (inheritedReplace) {
+          dirtyRegionQueue.push_front(QueuedDirtyRegion{
+              std::move(item), inheritedMode, true, inheritedBatchId});
+        } else {
+          dirtyRegionQueue.push_back(QueuedDirtyRegion{
+              std::move(item), inheritedMode, false, inheritedBatchId});
+        }
+      }
+      for (const auto batchId : staleReplaceBatches) {
+        for (auto &q : dirtyRegionQueue) {
+          if (q.reanalyzeBatchId == batchId) {
+            q.replaceWholeProject = true;
+            break;
+          }
+        }
       }
     }
   }
@@ -2176,12 +2214,15 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
         if (dirtyRegionItem.has_value() && self->multiRegionCapture &&
             !self->multiRegionCapture->isRegionCurrentAndDirty(
                 dirtyRegionItem->startSample, dirtyRegionItem->generation)) {
-          {
-            const juce::ScopedLock ql(self->captureQueueLock);
-            self->araAnalysisLoading = false;
-            self->dirtyRegionAnalysisActive = false;
+          if (!self->araAnalysisProjectSnapshot && previousCapturedProject) {
+            self->araAnalysisProjectSnapshot =
+                std::make_unique<Project>(*previousCapturedProject);
+            self->updateHeadlessAudioSnapshot(
+                self->araAnalysisProjectSnapshot.get());
+            self->invalidateAraAnalysisProjectJson();
+            self->araAnalysisReady = true;
           }
-          self->pumpDirtyCaptureRegionQueue();
+          failAndPump();
           return;
         }
 

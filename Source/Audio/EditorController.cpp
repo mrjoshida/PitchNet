@@ -745,7 +745,8 @@ void EditorController::setHostAudioAsync(
                              {
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      isLoadingAudio = false;
+      if (hostAnalysisJobId.load() == jobId)
+        isLoadingAudio = false;
       if (options.onCancelled && !shuttingDown.load())
         juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
@@ -770,7 +771,8 @@ void EditorController::setHostAudioAsync(
 
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      isLoadingAudio = false;
+      if (hostAnalysisJobId.load() == jobId)
+        isLoadingAudio = false;
       if (options.onCancelled && !shuttingDown.load())
         juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
@@ -833,7 +835,8 @@ void EditorController::setHostAudioAsync(
 
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      isLoadingAudio = false;
+      if (hostAnalysisJobId.load() == jobId)
+        isLoadingAudio = false;
       if (options.onCancelled && !shuttingDown.load())
         juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;

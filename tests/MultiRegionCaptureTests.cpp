@@ -625,16 +625,48 @@ void currentAndDirtyChecksAndExtremeSampleGuards()
     CHECK(mgr.markRegionClean(500, gen2));
     CHECK(!mgr.isRegionCurrentAndDirty(500, gen2));
 
-    // Pathological INT64_MAX host sample positions do not overflow or crash.
+    // Pathological INT64_MAX -> negative jump must not trigger signed overflow UB.
     mgr.armCapture();
     auto blk = makeConstantBlock(2, 64, 0.1f);
     mgr.processCaptureBlock(blk, true, std::numeric_limits<std::int64_t>::max() - 10);
+    mgr.processCaptureBlock(blk, true, -100);
     mgr.publishPlaybackSnapshot(48000.0);
     juce::AudioBuffer<float> out(2, 64);
     juce::AudioPlayHead::PositionInfo pos;
     pos.setIsPlaying(true);
     pos.setTimeInSamples(std::numeric_limits<std::int64_t>::max() - 10);
     CHECK(!mgr.processPlaybackBlock(blk, out, &pos));
+    pos.setTimeInSamples(-100);
+    CHECK(!mgr.processPlaybackBlock(blk, out, &pos));
+
+    // Invalid prepare() returns false without clearing existing regions or snapshot.
+    mgr.clearAllRegions();
+    CHECK(mgr.prepare(48000.0, 2, 64, 60, 1.0));
+    CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(2, 128, 0.3f), 48000.0, false));
+    mgr.publishPlaybackSnapshot(48000.0);
+    CHECK(mgr.hasPlaybackSnapshot());
+    CHECK(!mgr.prepare(0.0, 2, 64, 60, 1.0));
+    CHECK(!mgr.prepare(std::numeric_limits<double>::quiet_NaN(), 2, 64, 60, 1.0));
+    CHECK(mgr.getRegionCount() == 1);
+    CHECK(mgr.hasPlaybackSnapshot());
+
+    // snapshotEpoch prevents concurrent publishPlaybackSnapshot() from resurrecting cleared audio.
+    std::atomic<bool> stopStress{false};
+    std::thread publisher([&]() {
+        while (!stopStress.load(std::memory_order_acquire))
+            mgr.publishPlaybackSnapshot(48000.0);
+    });
+    for (int i = 0; i < 50; ++i)
+    {
+        mgr.ingestRegionAudio(0, makeConstantBlock(2, 128, 0.3f), 48000.0, false);
+        mgr.clearAllRegions();
+        CHECK(mgr.getRegionCount() == 0);
+    }
+    stopStress.store(true, std::memory_order_release);
+    publisher.join();
+    mgr.clearAllRegions();
+    CHECK(mgr.getRegionCount() == 0);
+    CHECK(!mgr.hasPlaybackSnapshot());
 }
 
 } // namespace

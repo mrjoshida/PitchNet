@@ -641,6 +641,9 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
             return {false, {}, "Requested sample range exceeds maximum capture length."};
     }
 
+    if (processor.isCaptureArmed())
+        return {false, {}, "Cannot trigger capture or re-analysis while capture is already armed."};
+
     if (processor.multiRegionCapture &&
         processor.multiRegionCapture->hasRegionIntersecting(capStart, capEnd))
     {
