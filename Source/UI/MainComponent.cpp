@@ -5468,6 +5468,23 @@ void MainComponent::triggerResynthesis()
     onPitchEditFinished();
 }
 
+void MainComponent::onExternalProjectMutation(bool noteListChanged)
+{
+  if (noteListChanged)
+    pianoRoll.noteListChanged();
+  parameterPanel.updateFromNote();
+  pianoRoll.invalidateBasePitchCache();
+  pianoRoll.repaint();
+  pianoRollView.refreshOverview();
+  if (commandManager)
+    commandManager->commandStatusChanged();
+}
+
+bool MainComponent::isInteractiveDragActive() const
+{
+  return pianoRoll.isInteractiveDragActive();
+}
+
 void MainComponent::setTrackViewModeAvailable(bool available) {
   toolbar.setTrackViewAvailable(available);
   // The left side panel is ARA only, like the Clip / Track toggle.

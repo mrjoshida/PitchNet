@@ -3,6 +3,7 @@
 #include "../Plugin/PluginProcessor.h"
 #if JucePlugin_Enable_ARA
 #include "../Plugin/ARADocumentController.h"
+#include "../Plugin/PitchNetAudioModification.h"
 #endif
 
 #include <algorithm>
@@ -29,31 +30,14 @@ bool ProcessorIpcBridge::start()
 
 void ProcessorIpcBridge::stop()
 {
-    alive->store(false);
     if (bridge)
         bridge->stop();
 }
 
 void ProcessorIpcBridge::refreshDescriptorAsync()
 {
-    if (!alive->load() || bridge == nullptr || !bridge->isRunning())
-        return;
-
-    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    if (mm == nullptr)
-        return;
-
-    if (mm->isThisTheMessageThread())
-    {
-        bridge->refreshDescriptor();
-        return;
-    }
-
-    auto aliveFlag = alive;
-    juce::MessageManager::callAsync([this, aliveFlag]() {
-        if (aliveFlag->load() && bridge != nullptr && bridge->isRunning())
-            bridge->refreshDescriptor();
-    });
+    if (bridge)
+        bridge->refreshDescriptorAsync();
 }
 
 int ProcessorIpcBridge::getPort() const noexcept
@@ -75,15 +59,23 @@ const juce::File& ProcessorIpcBridge::getDescriptorFile() const noexcept
 
 juce::String ProcessorIpcBridge::getTrackName() const
 {
-    if (processor.hostTrackName.isNotEmpty())
-        return processor.hostTrackName;
+    {
+        const juce::SpinLock::ScopedLockType lock(processor.hostTrackNameLock);
+        if (processor.hostTrackName.isNotEmpty())
+            return processor.hostTrackName;
+    }
+
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr || !mm->isThisTheMessageThread())
+        return "PitchNet";
 
 #if JucePlugin_Enable_ARA
     if (processor.activeModification != nullptr)
     {
         if (auto* seq = processor.araSequenceFor(processor.activeModification))
         {
-            const auto seqName = juce::String(seq->getName());
+            const char* rawName = seq->getName();
+            const auto seqName = rawName != nullptr ? juce::String::fromUTF8(rawName).trim() : juce::String();
             if (seqName.isNotEmpty())
                 return seqName;
         }
@@ -150,6 +142,59 @@ int ProcessorIpcBridge::getRegionCount() const
     return 0;
 }
 
+double ProcessorIpcBridge::getTimelineOffsetSeconds() const
+{
+#if JucePlugin_Enable_ARA
+    if (processor.activeModification != nullptr)
+    {
+        const auto span = processor.activeRegionSpanInModificationTime();
+        return processor.activeRegionStartSeconds - span.first;
+    }
+#endif
+
+    // Non-ARA projects are already repadded onto the host timeline (sample 0 == host 0s),
+    // so adding audioData.timelineOffsetSeconds here would double-count the offset.
+    return 0.0;
+}
+
+bool ProcessorIpcBridge::isInteractiveDragActive() const
+{
+    return processor.mainComponent != nullptr &&
+           processor.mainComponent->isInteractiveDragActive();
+}
+
+juce::String ProcessorIpcBridge::getActiveRegionKey() const
+{
+#if JucePlugin_Enable_ARA
+    return processor.activeRegionKey;
+#else
+    return {};
+#endif
+}
+
+Project* ProcessorIpcBridge::getProjectForRegionKey(const juce::String& regionKey)
+{
+#if JucePlugin_Enable_ARA
+    if (regionKey.isNotEmpty())
+    {
+        if (processor.mainComponent != nullptr &&
+            processor.canvasShowsActiveAraRegion &&
+            processor.activeRegionKey == regionKey)
+        {
+            if (auto* uiProject = processor.mainComponent->getProject())
+                return uiProject;
+        }
+        if (auto it = processor.araRegions.find(regionKey);
+            it != processor.araRegions.end() && it->second.project != nullptr)
+            return it->second.project.get();
+        return nullptr;
+    }
+#else
+    juce::ignoreUnused(regionKey);
+#endif
+    return getActiveProject();
+}
+
 Project* ProcessorIpcBridge::getActiveProject()
 {
     if (processor.mainComponent != nullptr)
@@ -189,19 +234,82 @@ PitchUndoManager* ProcessorIpcBridge::getActiveUndoManager()
     return processor.undoManager.get();
 }
 
-void ProcessorIpcBridge::onProjectEdited(Project& project, bool needsResynthesis)
+void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged, bool needsResynthesis)
 {
-    processor.updateProjectStateFromEditor(project);
-    if (processor.mainComponent != nullptr)
+    if (processor.mainComponent != nullptr && processor.mainComponent->getProject() == &project)
+        processor.mainComponent->onExternalProjectMutation(noteListChanged);
+
+#if JucePlugin_Enable_ARA
+    // Headless ARA edit: editor window is closed, so canvasShowsActiveAraRegion is false.
+    // Publish directly against activeModification so REAPER ARA playback reflects edits.
+    if (processor.mainComponent == nullptr &&
+        !processor.canvasShowsActiveAraRegion &&
+        processor.activeRegionKey.isNotEmpty() &&
+        processor.activeModification != nullptr)
     {
-        if (auto* comp = processor.mainComponent->getComponent())
-            comp->repaint();
+        ++processor.araCanvasEditSerial;
+        processor.stampActiveRegionSpan(project);
+        if (&project != processor.araAnalysisProjectSnapshot.get())
+        {
+            if (processor.araAnalysisProjectSnapshot != nullptr)
+                *processor.araAnalysisProjectSnapshot = project;
+            else
+                processor.araAnalysisProjectSnapshot = std::make_unique<Project>(project);
+        }
+        processor.invalidateAraAnalysisProjectJson();
+        processor.publishPersistentProjectSnapshot(project);
+
+        juce::MemoryBlock archive;
+        if (processor.serializeAraRegionProject(processor.activeRegionKey, archive))
+            processor.activeModification->setProjectArchive(archive.getData(), archive.getSize());
+
+        if (needsResynthesis)
+        {
+            processor.requestPluginProjectRender(project, processor.activeModification);
+        }
+        else if (PitchNetAudioProcessor::projectHasRegionEdits(project))
+        {
+            const auto polyPlayback = project.isPolyphonic() ? project.getPolyphonicPlayback() : nullptr;
+            static const juce::AudioBuffer<float> noAudio;
+            const auto& processed = project.isPolyphonic()
+                ? (polyPlayback ? *polyPlayback : noAudio)
+                : project.getAudioData().waveform;
+            const double processedRate = project.getAudioData().sampleRate > 0
+                ? static_cast<double>(project.getAudioData().sampleRate)
+                : processor.getHostSampleRate();
+            if (processed.getNumSamples() > 0 && processedRate > 0.0)
+            {
+                processor.activeModification->setProcessedAudio(processed, processedRate, 0);
+                processor.activeModification->notifyContentChanged(
+                    juce::ARAContentUpdateScopes::samplesAreAffected(), true);
+                for (auto* region : processor.activeModification->getPlaybackRegions())
+                    if (region != nullptr)
+                        region->notifyContentChanged(
+                            juce::ARAContentUpdateScopes::samplesAreAffected(), true);
+            }
+        }
+        else if (processor.activeModification->hasProcessedAudio())
+        {
+            processor.activeModification->clearProcessedAudio();
+            processor.activeModification->notifyContentChanged(
+                juce::ARAContentUpdateScopes::samplesAreAffected(), true);
+            for (auto* region : processor.activeModification->getPlaybackRegions())
+                if (region != nullptr)
+                    region->notifyContentChanged(
+                        juce::ARAContentUpdateScopes::samplesAreAffected(), true);
+        }
+        return;
     }
+#endif
+
+    processor.updateProjectStateFromEditor(project);
 
     if (needsResynthesis)
         processor.requestPluginProjectRender(project);
     else if (processor.mainComponent == nullptr)
         processor.bindRealtimeProcessorHeadless();
+    else
+        processor.mainComponent->bindRealtimeProcessor(processor.realtimeProcessor);
 }
 
 CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSample,
@@ -209,6 +317,38 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
 {
     if (startSample < 0 || endSample <= startSample)
         return {false, {}, "Invalid sample range."};
+
+#if JucePlugin_Enable_ARA
+    if (processor.araDocumentController != nullptr && processor.activeModification != nullptr)
+    {
+        juce::ARAPlaybackRegion* targetRegion = nullptr;
+        for (auto* region : processor.activeModification->getPlaybackRegions<juce::ARAPlaybackRegion>())
+        {
+            if (region == nullptr)
+                continue;
+            if (processor.activeRegionSelector.isNotEmpty() &&
+                pitchnetRegionSelector(*region) == processor.activeRegionSelector)
+            {
+                targetRegion = region;
+                break;
+            }
+            if (targetRegion == nullptr && pitchnetRegionKey(*region) == processor.activeRegionKey)
+                targetRegion = region;
+        }
+        if (targetRegion == nullptr)
+            return {false, {}, "No active ARA playback region available for re-analysis."};
+
+        const auto liveKey = pitchnetRegionKey(*targetRegion);
+        if (processor.hasAraRegionProject(liveKey) &&
+            !processor.araRegionProjectNeedsSourceHydration(liveKey))
+        {
+            return {false, {}, "ARA region is already analyzed; partial region re-analysis requires Spec 3."};
+        }
+
+        processor.araDocumentController->requestRegionCanvasAnalysis(targetRegion);
+        return {true, "ara_reanalysis_triggered", {}};
+    }
+#endif
 
     if (auto* project = getActiveProject())
     {
@@ -226,14 +366,13 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
                 ? processor.getHostSampleRate()
                 : static_cast<double>(rate);
             const double scale = static_cast<double>(rate) / hostRate;
-            const auto localStart = static_cast<int>(std::clamp<juce::int64>(
-                static_cast<juce::int64>(std::llround(static_cast<double>(startSample) * scale)),
-                0,
-                static_cast<juce::int64>(recorded.getNumSamples())));
-            const auto localEnd = static_cast<int>(std::clamp<juce::int64>(
-                static_cast<juce::int64>(std::llround(static_cast<double>(endSample) * scale)),
-                static_cast<juce::int64>(localStart),
-                static_cast<juce::int64>(recorded.getNumSamples())));
+            const double maxLocal = static_cast<double>(recorded.getNumSamples());
+
+            // Non-ARA recorded buffers are already padded onto the host timeline starting at sample 0.
+            const double localStartD = std::clamp(static_cast<double>(startSample) * scale, 0.0, maxLocal);
+            const double localEndD = std::clamp(static_cast<double>(endSample) * scale, localStartD, maxLocal);
+            const int localStart = static_cast<int>(std::llround(localStartD));
+            const int localEnd = static_cast<int>(std::llround(localEndD));
 
             if (localEnd > localStart)
             {
@@ -242,7 +381,7 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
                 for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
                     slice.copyFrom(ch, 0, recorded, ch, localStart, sliceSamples);
 
-                const double timelineOffsetSec = static_cast<double>(startSample) / hostRate;
+                const double timelineOffsetSec = (static_cast<double>(localStart) / scale) / hostRate;
                 processor.requestCapturedAudioAnalysis(slice, static_cast<double>(rate), timelineOffsetSec);
                 return {true, "reanalysis_triggered", {}};
             }

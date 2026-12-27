@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -25,7 +26,7 @@ namespace pitchnet::ipc
  * - Binds strictly to 127.0.0.1:0 (OS-assigned ephemeral port).
  * - Publishes /tmp/pitchnet/instances/<uuid>.json on start and removes it cleanly on stop.
  * - Marshals all state reads and mutating edits onto JUCE's message thread via
- *   juce::MessageManager::callAsync with deadlock-free shutdown signaling.
+ *   juce::MessageManager::callAsync with timeout-abandonment and deadlock-free teardown.
  * - Zero audio-thread locks, I/O, or allocations.
  */
 class HttpControlBridge
@@ -38,6 +39,7 @@ public:
     bool start();
     void stop();
     void refreshDescriptor();
+    void refreshDescriptorAsync();
 
     bool isRunning() const noexcept { return running.load(); }
     int getPort() const noexcept { return boundPort.load(); }
@@ -50,14 +52,29 @@ private:
         std::mutex mutex;
         std::condition_variable cv;
         bool stopping = false;
+        std::atomic<bool> alive{true};
         std::mutex messageExecMutex;
     };
 
-    void registerRoutes();
-    void writeDescriptorAtomic(const InstanceMetadata& meta);
+    class DescriptorRefresher final : private juce::AsyncUpdater
+    {
+    public:
+        explicit DescriptorRefresher(HttpControlBridge& ownerIn) : owner(ownerIn) {}
+        void trigger() { triggerAsyncUpdate(); }
+        void cancel() { cancelPendingUpdate(); }
+
+    private:
+        void handleAsyncUpdate() override { owner.handleDescriptorRefresh(); }
+        HttpControlBridge& owner;
+    };
+
+    void registerRoutes(httplib::Server& srv, int port);
+    void handleDescriptorRefresh();
+    bool writeDescriptorAtomic(const InstanceMetadata& meta);
     void removeDescriptorFile();
-    InstanceMetadata captureMetadataOnMessageThread() const;
-    EngineResult dispatchToMessageThread(std::function<EngineResult()> task);
+    InstanceMetadata captureMetadata(bool allowHostProjectLookup) const;
+    EngineResult dispatchToMessageThread(std::function<EngineResult(const std::shared_ptr<SharedState>&)> task);
+    EditContext makeEditContext(const std::shared_ptr<SharedState>& state);
 
     IpcBridgeHost& host;
     juce::String uuid;
@@ -68,7 +85,11 @@ private:
     std::thread serverThread;
     std::atomic<bool> running{false};
     std::atomic<int> boundPort{0};
+    std::atomic<std::uint64_t> tmpFileSeq{0};
+    std::mutex descriptorFileMutex;
+    std::mutex statePtrMutex;
     std::shared_ptr<SharedState> sharedState = std::make_shared<SharedState>();
+    DescriptorRefresher descriptorRefresher{*this};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(HttpControlBridge)
 };

@@ -29,11 +29,19 @@ public:
     virtual double getBpm() const = 0;
     virtual double getPlayheadSec() const = 0;
     virtual int getRegionCount() const = 0;
+    virtual double getTimelineOffsetSeconds() const { return 0.0; }
+    virtual bool isInteractiveDragActive() const { return false; }
+    virtual juce::String getActiveRegionKey() const { return {}; }
 
     virtual Project* getActiveProject() = 0;
+    virtual Project* getProjectForRegionKey(const juce::String& regionKey)
+    {
+        juce::ignoreUnused(regionKey);
+        return getActiveProject();
+    }
     virtual PitchUndoManager* getActiveUndoManager() = 0;
 
-    virtual void onProjectEdited(Project& project, bool needsResynthesis) = 0;
+    virtual void onProjectEdited(Project& project, bool noteListChanged, bool needsResynthesis) = 0;
     virtual CaptureRegionResult triggerCaptureRegion(juce::int64 startSample,
                                                      juce::int64 endSample) = 0;
 };

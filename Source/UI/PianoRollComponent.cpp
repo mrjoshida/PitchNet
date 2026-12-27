@@ -5013,6 +5013,16 @@ void PianoRollComponent::noteListChanged()
   updatePreviewButtonBounds();
 }
 
+bool PianoRollComponent::isInteractiveDragActive() const
+{
+  return trackGestureActive || trackBoxSelecting ||
+         (selectHandler_ && selectHandler_->isActive()) ||
+         (timingHandler_ && timingHandler_->isActive()) ||
+         (pitchDrawingHandler_ && pitchDrawingHandler_->isActive()) ||
+         (splitHandler_ && splitHandler_->isActive()) ||
+         (pitchToolController && pitchToolController->isDragging());
+}
+
 void PianoRollComponent::updateScrollBars()
 {
   if (project)

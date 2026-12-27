@@ -1,21 +1,19 @@
 #include "NoteEditEngine.h"
 
 #include "../Audio/BreathSibilanceDetector.h"
+#include "../Audio/ProjectGain.h"
 #include "../UI/PianoRoll/NoteSplitter.h"
-#include "../Undo/DragActions.h"
 #include "../Undo/GainEditAction.h"
 #include "../Undo/NoteActions.h"
-#include "../Undo/PitchToolAction.h"
 #include "../Utils/Constants.h"
 #include "../Utils/PitchCurveProcessor.h"
-#include "../Utils/TransformParams.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace pitchnet::ipc
@@ -25,7 +23,9 @@ namespace
 
 double normalizeZero(double v)
 {
-    return std::abs(v) < 1.0e-9 ? 0.0 : v;
+    if (!std::isfinite(v) || std::abs(v) < 1.0e-9)
+        return 0.0;
+    return v;
 }
 
 bool isNoteBreathOrSibilant(const Project& project, const Note& note)
@@ -67,77 +67,402 @@ void markAllNotesBounds(const Project& project, int& minFrame, int& maxFrame)
     }
 }
 
-class CompositeUndoAction final : public UndoableAction
+void restoreDirtyRange(Project& project, const std::pair<int, int>& savedRange)
+{
+    project.clearF0DirtyRange();
+    if (savedRange.first >= 0 && savedRange.second >= 0)
+        project.setF0DirtyRange(savedRange.first, savedRange.second);
+}
+
+bool noteCurvesDiffer(const Note& a, const Note& b)
+{
+    return a.getDeltaPitch() != b.getDeltaPitch() ||
+           a.getOriginalDeltaPitch() != b.getOriginalDeltaPitch() ||
+           a.getBakedDeltaPitch() != b.getBakedDeltaPitch() ||
+           a.getMidiNote() != b.getMidiNote() ||
+           a.getPitchOffset() != b.getPitchOffset() ||
+           a.getTiltLeft() != b.getTiltLeft() ||
+           a.getTiltRight() != b.getTiltRight();
+}
+
+struct MovePitchEntry
+{
+    juce::int64 id = 0;
+    float oldMidi = 0.0f;
+    float newMidi = 0.0f;
+    float oldLastNonMacro = 0.0f;
+    float newLastNonMacro = 0.0f;
+    float oldMacroCenter = 0.0f;
+    float newMacroCenter = 0.0f;
+};
+
+struct FloatEntry
+{
+    juce::int64 id = 0;
+    float oldVal = 0.0f;
+    float newVal = 0.0f;
+};
+
+struct StepRecord
+{
+    enum class Kind
+    {
+        MovePitch,
+        Drift,
+        Formant,
+        Gain,
+        Split,
+        Merge
+    };
+
+    Kind kind = Kind::MovePitch;
+    std::vector<MovePitchEntry> moveEntries;
+    std::vector<FloatEntry> floatEntries;
+    int gainFirstSample = 0;
+    int gainLastSample = 0;
+    Note originalNote;
+    Note firstNote;
+    Note secondNote;
+    Note mergedNote;
+    std::vector<Note> neighboursBefore;
+    std::vector<Note> neighboursAfter;
+};
+
+class IpcEditUndoAction final : public UndoableAction
 {
 public:
-    CompositeUndoAction(Project& projectIn,
-                        std::vector<std::unique_ptr<UndoableAction>> actionsIn,
-                        juce::String nameIn,
-                        bool rebuildCurvesIn,
-                        int minFrameIn,
-                        int maxFrameIn,
-                        std::function<void(bool)> onAfterApplyIn)
-        : project(projectIn),
-          actions(std::move(actionsIn)),
-          name(std::move(nameIn)),
-          rebuildCurves(rebuildCurvesIn),
-          minFrame(minFrameIn),
-          maxFrame(maxFrameIn),
-          onAfterApply(std::move(onAfterApplyIn))
+    IpcEditUndoAction(std::shared_ptr<std::atomic<bool>> hostAliveIn,
+                      std::function<Project*()> resolveProjectIn,
+                      std::function<void(Project&, bool, bool)> onChangedIn,
+                      std::vector<StepRecord> stepsIn,
+                      juce::String nameIn)
+        : hostAlive(std::move(hostAliveIn)),
+          resolveProject(std::move(resolveProjectIn)),
+          onChanged(std::move(onChangedIn)),
+          steps(std::move(stepsIn)),
+          name(std::move(nameIn))
     {
     }
 
-    void undo() override
-    {
-        for (auto it = actions.rbegin(); it != actions.rend(); ++it)
-        {
-            if (*it)
-                (*it)->undo();
-        }
-        finalize();
-    }
-
-    void redo() override
-    {
-        for (auto& action : actions)
-        {
-            if (action)
-                action->redo();
-        }
-        finalize();
-    }
+    void undo() override { apply(false); }
+    void redo() override { apply(true); }
 
     juce::String getName() const override { return name; }
 
-    bool requiresAudioResynthesis() const override
-    {
-        for (const auto& action : actions)
-        {
-            if (action && action->requiresAudioResynthesis())
-                return true;
-        }
-        return false;
-    }
+    // Return false because our own callback handles resynthesis and UI refresh.
+    // Returning true causes MainComponent::afterHistoryChange() to fire a second
+    // redundant vocoder pass on Cmd+Z / Cmd+Shift+Z.
+    bool requiresAudioResynthesis() const override { return false; }
 
 private:
-    void finalize()
+    void apply(bool isRedo)
     {
-        if (rebuildCurves)
-            rebuildAndMarkDirty(project, minFrame, maxFrame);
-        else
-            project.setModified(true);
+        if (hostAlive && !hostAlive->load())
+            return;
+        auto* project = resolveProject ? resolveProject() : nullptr;
+        if (project == nullptr)
+            return;
 
-        if (onAfterApply)
-            onAfterApply(requiresAudioResynthesis());
+        bool rebuildCurves = false;
+        bool noteListChanged = false;
+        bool needsResynth = false;
+        bool anyApplied = false;
+        int minFrame = std::numeric_limits<int>::max();
+        int maxFrame = -1;
+
+        auto expandNote = [&](const Note& n) {
+            minFrame = std::min(minFrame, n.getStartFrame());
+            maxFrame = std::max(maxFrame, n.getEndFrame());
+        };
+
+        auto applyOne = [&](const StepRecord& step) {
+            switch (step.kind)
+            {
+                case StepRecord::Kind::MovePitch:
+                {
+                    for (const auto& entry : step.moveEntries)
+                    {
+                        if (auto* note = project->findNoteById(entry.id))
+                        {
+                            note->setMidiNote(isRedo ? entry.newMidi : entry.oldMidi);
+                            note->setLastNonMacroMidiNote(isRedo ? entry.newLastNonMacro : entry.oldLastNonMacro);
+                            note->setMacroPitchCenter(isRedo ? entry.newMacroCenter : entry.oldMacroCenter);
+                            note->markDirty();
+                            note->markSynthDirty();
+                            expandNote(*note);
+                            anyApplied = true;
+                        }
+                    }
+                    if (anyApplied)
+                    {
+                        rebuildCurves = true;
+                        needsResynth = true;
+                    }
+                    break;
+                }
+                case StepRecord::Kind::Drift:
+                {
+                    bool matched = false;
+                    for (const auto& entry : step.floatEntries)
+                    {
+                        if (auto* note = project->findNoteById(entry.id))
+                        {
+                            note->setPitchDrift(isRedo ? entry.newVal : entry.oldVal);
+                            note->markDirty();
+                            note->markSynthDirty();
+                            expandNote(*note);
+                            matched = true;
+                            anyApplied = true;
+                        }
+                    }
+                    if (matched)
+                    {
+                        rebuildCurves = true;
+                        needsResynth = true;
+                    }
+                    break;
+                }
+                case StepRecord::Kind::Formant:
+                {
+                    bool matched = false;
+                    for (const auto& entry : step.floatEntries)
+                    {
+                        if (auto* note = project->findNoteById(entry.id))
+                        {
+                            note->setFormantShift(isRedo ? entry.newVal : entry.oldVal);
+                            note->markDirty();
+                            note->markSynthDirty();
+                            expandNote(*note);
+                            matched = true;
+                            anyApplied = true;
+                        }
+                    }
+                    if (matched)
+                    {
+                        rebuildCurves = true;
+                        needsResynth = true;
+                    }
+                    break;
+                }
+                case StepRecord::Kind::Gain:
+                {
+                    bool matched = false;
+                    for (const auto& entry : step.floatEntries)
+                    {
+                        if (project->findNoteById(entry.id) != nullptr)
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched)
+                        break;
+                    auto setVols = [&](bool targetAfter) {
+                        for (const auto& entry : step.floatEntries)
+                        {
+                            if (auto* note = project->findNoteById(entry.id))
+                            {
+                                note->setVolumeDb(targetAfter ? entry.newVal : entry.oldVal);
+                                note->setRenderedEdit(!note->isNeutralForOriginalWaveform());
+                            }
+                        }
+                    };
+                    setVols(!isRedo);
+                    GainEditAction::applyChange(
+                        *project,
+                        [&]() { setVols(isRedo); },
+                        step.gainFirstSample,
+                        step.gainLastSample);
+                    anyApplied = true;
+                    break;
+                }
+                case StepRecord::Kind::Split:
+                {
+                    if (isRedo)
+                    {
+                        if (project->findNoteById(step.firstNote.getId()) == nullptr)
+                            break;
+                        restoreNotes(*project, {step.firstNote});
+                        project->addNote(step.secondNote);
+                        restoreNotes(*project, step.neighboursAfter);
+                        expandNote(step.firstNote);
+                        expandNote(step.secondNote);
+                    }
+                    else
+                    {
+                        if (!project->removeNoteById(step.secondNote.getId()) &&
+                            project->findNoteById(step.originalNote.getId()) == nullptr)
+                            break;
+                        restoreNotes(*project, {step.originalNote});
+                        restoreNotes(*project, step.neighboursBefore);
+                        expandNote(step.originalNote);
+                    }
+                    rebuildCurves = true;
+                    noteListChanged = true;
+                    anyApplied = true;
+                    break;
+                }
+                case StepRecord::Kind::Merge:
+                {
+                    if (isRedo)
+                    {
+                        if (project->findNoteById(step.mergedNote.getId()) == nullptr &&
+                            project->findNoteById(step.secondNote.getId()) == nullptr)
+                            break;
+                        restoreNotes(*project, {step.mergedNote});
+                        project->removeNoteById(step.secondNote.getId());
+                        restoreNotes(*project, step.neighboursAfter);
+                        expandNote(step.mergedNote);
+                    }
+                    else
+                    {
+                        if (project->findNoteById(step.firstNote.getId()) == nullptr)
+                            break;
+                        restoreNotes(*project, {step.firstNote});
+                        project->addNote(step.secondNote);
+                        restoreNotes(*project, step.neighboursBefore);
+                        expandNote(step.firstNote);
+                        expandNote(step.secondNote);
+                    }
+                    rebuildCurves = true;
+                    noteListChanged = true;
+                    anyApplied = true;
+                    break;
+                }
+            }
+        };
+
+        if (isRedo)
+        {
+            for (auto it = steps.begin(); it != steps.end(); ++it)
+                applyOne(*it);
+        }
+        else
+        {
+            for (auto it = steps.rbegin(); it != steps.rend(); ++it)
+                applyOne(*it);
+        }
+
+        if (!anyApplied)
+            return;
+
+        if (rebuildCurves)
+            rebuildAndMarkDirty(*project, minFrame, maxFrame);
+        else
+            project->setModified(true);
+
+        if (onChanged)
+            onChanged(*project, noteListChanged, needsResynth);
     }
 
-    Project& project;
-    std::vector<std::unique_ptr<UndoableAction>> actions;
+    std::shared_ptr<std::atomic<bool>> hostAlive;
+    std::function<Project*()> resolveProject;
+    std::function<void(Project&, bool, bool)> onChanged;
+    std::vector<StepRecord> steps;
     juce::String name;
-    bool rebuildCurves = false;
-    int minFrame = std::numeric_limits<int>::max();
-    int maxFrame = -1;
-    std::function<void(bool)> onAfterApply;
+};
+
+struct QuantizeEntry
+{
+    juce::int64 id = 0;
+    float oldMidi = 0.0f;
+    float newMidi = 0.0f;
+    float oldLastNonMacro = 0.0f;
+    float oldPitchOffset = 0.0f;
+    float newPitchOffset = 0.0f;
+    float oldMacroCenter = 0.0f;
+    float newMacroCenter = 0.0f;
+    float oldDrift = 1.0f;
+    float newDrift = 1.0f;
+};
+
+class IpcQuantizeUndoAction final : public UndoableAction
+{
+public:
+    IpcQuantizeUndoAction(std::shared_ptr<std::atomic<bool>> hostAliveIn,
+                          std::function<Project*()> resolveProjectIn,
+                          std::function<void(Project&, bool, bool)> onChangedIn,
+                          std::vector<QuantizeEntry> entriesIn,
+                          float oldProjectCenterIn,
+                          float newProjectCenterIn,
+                          bool applyCenterIn,
+                          bool applyDriftIn)
+        : hostAlive(std::move(hostAliveIn)),
+          resolveProject(std::move(resolveProjectIn)),
+          onChanged(std::move(onChangedIn)),
+          entries(std::move(entriesIn)),
+          oldProjectCenter(oldProjectCenterIn),
+          newProjectCenter(newProjectCenterIn),
+          applyCenter(applyCenterIn),
+          applyDrift(applyDriftIn)
+    {
+    }
+
+    void undo() override { apply(false, true); }
+    void redo() override { apply(true, true); }
+    void applyInitial() { apply(true, false); }
+
+    juce::String getName() const override { return "IPC Quantize"; }
+    bool requiresAudioResynthesis() const override { return false; }
+
+private:
+    void apply(bool isRedo, bool shouldNotify)
+    {
+        if (hostAlive && !hostAlive->load())
+            return;
+        auto* project = resolveProject ? resolveProject() : nullptr;
+        if (project == nullptr)
+            return;
+
+        int minFrame = std::numeric_limits<int>::max();
+        int maxFrame = -1;
+        bool anyMatched = false;
+
+        for (const auto& entry : entries)
+        {
+            auto* note = project->findNoteById(entry.id);
+            if (note == nullptr)
+                continue;
+
+            if (applyCenter)
+            {
+                note->setMidiNoteFromPitchCorrection(isRedo ? entry.newMidi : entry.oldMidi);
+                note->setLastNonMacroMidiNote(entry.oldLastNonMacro);
+                note->setPitchOffset(isRedo ? entry.newPitchOffset : entry.oldPitchOffset);
+                note->setMacroPitchCenter(isRedo ? entry.newMacroCenter : entry.oldMacroCenter);
+            }
+            if (applyDrift)
+                note->setPitchDrift(isRedo ? entry.newDrift : entry.oldDrift);
+
+            note->markDirty();
+            note->markSynthDirty();
+            minFrame = std::min(minFrame, note->getStartFrame());
+            maxFrame = std::max(maxFrame, note->getEndFrame());
+            anyMatched = true;
+        }
+
+        if (!anyMatched)
+            return;
+
+        if (applyCenter)
+            project->setPitchCenter(isRedo ? newProjectCenter : oldProjectCenter);
+
+        if (maxFrame < minFrame)
+            markAllNotesBounds(*project, minFrame, maxFrame);
+
+        rebuildAndMarkDirty(*project, minFrame, maxFrame);
+        if (shouldNotify && onChanged)
+            onChanged(*project, false, true);
+    }
+
+    std::shared_ptr<std::atomic<bool>> hostAlive;
+    std::function<Project*()> resolveProject;
+    std::function<void(Project&, bool, bool)> onChanged;
+    std::vector<QuantizeEntry> entries;
+    float oldProjectCenter = 0.0f;
+    float newProjectCenter = 0.0f;
+    bool applyCenter = false;
+    bool applyDrift = false;
 };
 
 bool parseIdArray(const juce::var& value, std::vector<juce::int64>& outIds, juce::String& error)
@@ -152,19 +477,20 @@ bool parseIdArray(const juce::var& value, std::vector<juce::int64>& outIds, juce
     outIds.reserve(static_cast<size_t>(arr->size()));
     for (const auto& item : *arr)
     {
-        if (!item.isInt() && !item.isInt64() && !item.isDouble())
+        juce::int64 id = 0;
+        if (!parseStrictInt64(item, id))
         {
-            error = "Every entry in 'ids' must be a numeric note ID.";
+            error = "Every entry in 'ids' must be an exact integer note ID.";
             return false;
         }
-        outIds.push_back(static_cast<juce::int64>(item));
+        outIds.push_back(id);
     }
     return true;
 }
 
 bool parseNumericValue(const juce::var& value, double& outNumber)
 {
-    if (!value.isDouble() && !value.isInt() && !value.isInt64())
+    if (value.isBool() || (!value.isDouble() && !value.isInt() && !value.isInt64()))
         return false;
     const double v = static_cast<double>(value);
     if (!std::isfinite(v))
@@ -209,15 +535,74 @@ float snapMidiToPitchClassMask(float midi, std::uint16_t mask)
     return static_cast<float>(bestMidi);
 }
 
-void rollbackActions(std::vector<std::unique_ptr<UndoableAction>>& applied)
+void collectNeighbourDiffs(const std::vector<Note>& before,
+                           const std::vector<Note>& after,
+                           const std::set<juce::int64>& excludedIds,
+                           std::vector<Note>& outBefore,
+                           std::vector<Note>& outAfter)
 {
-    for (auto it = applied.rbegin(); it != applied.rend(); ++it)
+    std::unordered_map<juce::int64, const Note*> beforeMap;
+    beforeMap.reserve(before.size());
+    for (const auto& n : before)
+        beforeMap[n.getId()] = &n;
+
+    for (const auto& afterNote : after)
     {
-        if (*it)
-            (*it)->undo();
+        if (excludedIds.count(afterNote.getId()) > 0)
+            continue;
+        auto it = beforeMap.find(afterNote.getId());
+        if (it == beforeMap.end())
+            continue;
+        if (noteCurvesDiffer(*it->second, afterNote))
+        {
+            outBefore.push_back(*it->second);
+            outAfter.push_back(afterNote);
+        }
     }
-    applied.clear();
 }
+
+struct BatchSnapshot
+{
+    std::vector<Note> notes;
+    std::vector<float> f0;
+    std::vector<float> basePitch;
+    std::vector<float> deltaPitch;
+    std::pair<int, int> dirtyRange{-1, -1};
+    bool modified = false;
+    bool hasWaveform = false;
+    juce::AudioBuffer<float> waveform;
+
+    static BatchSnapshot capture(const Project& project, bool includeWaveform)
+    {
+        BatchSnapshot snap;
+        snap.notes = project.getNotes();
+        const auto& audio = project.getAudioData();
+        snap.f0 = audio.f0;
+        snap.basePitch = audio.basePitch;
+        snap.deltaPitch = audio.deltaPitch;
+        snap.dirtyRange = project.getF0DirtyRange();
+        snap.modified = project.isModified();
+        if (includeWaveform)
+        {
+            snap.hasWaveform = true;
+            snap.waveform.makeCopyOf(audio.waveform);
+        }
+        return snap;
+    }
+
+    void restore(Project& project) const
+    {
+        project.getNotes() = notes;
+        auto& audio = project.getAudioData();
+        audio.f0 = f0;
+        audio.basePitch = basePitch;
+        audio.deltaPitch = deltaPitch;
+        if (hasWaveform)
+            audio.waveform.makeCopyOf(waveform);
+        restoreDirtyRange(project, dirtyRange);
+        project.setModified(modified);
+    }
+};
 
 } // namespace
 
@@ -232,7 +617,7 @@ juce::var NoteEditEngine::buildStateJson(const IpcBridgeHost& host, const Projec
     {
         keyRoot = project->getScaleRootNote();
         scaleMode = project->getScaleMode();
-        if (scaleMode == ScaleMode::None || scaleMode == ScaleMode::Chromatic)
+        if (scaleMode == ScaleMode::None)
         {
             const auto preferred = project->getPreferredScaleMode();
             if (preferred != ScaleMode::None)
@@ -254,14 +639,13 @@ juce::var NoteEditEngine::buildStateJson(const IpcBridgeHost& host, const Projec
     return juce::var(obj.release());
 }
 
-juce::var NoteEditEngine::buildNotesJson(const Project* project)
+juce::var NoteEditEngine::buildNotesJson(const IpcBridgeHost& host, const Project* project)
 {
     juce::Array<juce::var> notesArray;
     if (project == nullptr)
         return juce::var(notesArray);
 
-    const auto& audioData = project->getAudioData();
-    const double timelineOffset = audioData.timelineOffsetSeconds;
+    const double timelineOffset = host.getTimelineOffsetSeconds();
 
     for (const auto& note : project->getNotes())
     {
@@ -297,7 +681,7 @@ EngineResult NoteEditEngine::applyEditBatch(
     Project& project,
     PitchUndoManager* undoManager,
     const juce::var& requestJson,
-    std::function<void(bool needsResynthesis)> onChanged)
+    const EditContext& context)
 {
     auto* rootObj = requestJson.getDynamicObject();
     if (rootObj == nullptr)
@@ -308,9 +692,34 @@ EngineResult NoteEditEngine::applyEditBatch(
     if (opsArr == nullptr || opsArr->isEmpty())
         return {400, makeErrorJson("Field 'ops' must be a non-empty array.")};
 
-    std::vector<std::unique_ptr<UndoableAction>> appliedActions;
+    bool hasGainOp = false;
+    bool hasStructuralOp = false;
+    for (int i = 0; i < opsArr->size(); ++i)
+    {
+        if (auto* opObj = opsArr->getReference(i).getDynamicObject())
+        {
+            const auto t = opObj->getProperty("type").toString();
+            if (t == "set_gain")
+                hasGainOp = true;
+            else if (t == "split_at" || t == "merge_ids")
+                hasStructuralOp = true;
+        }
+    }
+
+    if (hasStructuralOp && context.isInteractiveDragActive)
+        return {409, makeErrorJson("Cannot split or merge notes while an interactive UI drag is active.")};
+
+    const BatchSnapshot snapshot = BatchSnapshot::capture(project, hasGainOp);
+    auto rollback = [&]() {
+        snapshot.restore(project);
+    };
+
+    std::vector<StepRecord> steps;
+    steps.reserve(static_cast<size_t>(opsArr->size()));
     std::set<juce::int64> modifiedIds;
     bool anyRebuildNeeded = false;
+    bool curvesDirtyInBatch = false;
+    bool anyNoteListChanged = false;
     bool anyResynthNeeded = false;
     int minDirtyFrame = std::numeric_limits<int>::max();
     int maxDirtyFrame = -1;
@@ -326,7 +735,7 @@ EngineResult NoteEditEngine::applyEditBatch(
         auto* opObj = opVar.getDynamicObject();
         if (opObj == nullptr)
         {
-            rollbackActions(appliedActions);
+            rollback();
             return {400, makeErrorJson("Each entry in 'ops' must be an object.")};
         }
 
@@ -335,7 +744,7 @@ EngineResult NoteEditEngine::applyEditBatch(
         juce::String idError;
         if (!parseIdArray(opObj->getProperty("ids"), ids, idError) || ids.empty())
         {
-            rollbackActions(appliedActions);
+            rollback();
             return {400, makeErrorJson(idError.isNotEmpty() ? idError : "Operation 'ids' must be non-empty.")};
         }
 
@@ -344,41 +753,55 @@ EngineResult NoteEditEngine::applyEditBatch(
             double deltaSt = 0.0;
             if (!parseNumericValue(opObj->getProperty("value"), deltaSt))
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("move_pitch requires a finite numeric 'value' (semitones).")};
             }
 
-            std::vector<Note*> notes;
-            std::vector<float> oldMidis;
-            std::vector<float> newMidis;
-            notes.reserve(ids.size());
-            oldMidis.reserve(ids.size());
-            newMidis.reserve(ids.size());
+            StepRecord step;
+            step.kind = StepRecord::Kind::MovePitch;
+            std::set<juce::int64> seen;
 
             for (const auto id : ids)
             {
+                if (!seen.insert(id).second)
+                    continue;
                 auto* note = project.findNoteById(id);
                 if (note == nullptr || note->isRest())
                 {
-                    rollbackActions(appliedActions);
+                    rollback();
                     return {400, makeErrorJson("Note ID not found: " + juce::String(id))};
                 }
+
                 const float oldMidi = note->getMidiNote();
-                const float newMidi = juce::jlimit(static_cast<float>(MIN_MIDI_NOTE),
-                                                   static_cast<float>(MAX_MIDI_NOTE),
-                                                   oldMidi + static_cast<float>(deltaSt));
-                notes.push_back(note);
-                oldMidis.push_back(oldMidi);
-                newMidis.push_back(newMidi);
+                const float oldLastNonMacro = note->getLastNonMacroMidiNote();
+                const float oldMacroCenter = note->getMacroPitchCenter();
+                const float offset = note->getPitchOffset();
+                const float targetAdjusted = juce::jlimit(
+                    static_cast<float>(MIN_MIDI_NOTE),
+                    static_cast<float>(MAX_MIDI_NOTE),
+                    oldMidi + offset + static_cast<float>(deltaSt));
+                const float newMidi = targetAdjusted - offset;
+
+                note->setMidiNote(newMidi);
+                note->markDirty();
+                note->markSynthDirty();
+
+                step.moveEntries.push_back({
+                    id,
+                    oldMidi,
+                    note->getMidiNote(),
+                    oldLastNonMacro,
+                    note->getLastNonMacroMidiNote(),
+                    oldMacroCenter,
+                    note->getMacroPitchCenter()
+                });
                 expandBounds(*note);
                 modifiedIds.insert(id);
             }
 
-            auto action = std::make_unique<MultiNoteMidiNudgeAction>(
-                project, notes, std::move(oldMidis), std::move(newMidis));
-            action->redo();
-            appliedActions.push_back(std::move(action));
+            steps.push_back(std::move(step));
             anyRebuildNeeded = true;
+            curvesDirtyInBatch = true;
             anyResynthNeeded = true;
         }
         else if (type == "scale_drift" || type == "shift_formant")
@@ -386,44 +809,50 @@ EngineResult NoteEditEngine::applyEditBatch(
             double val = 0.0;
             if (!parseNumericValue(opObj->getProperty("value"), val))
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson(type + " requires a finite numeric 'value'.")};
             }
 
-            std::vector<Note*> notes;
-            std::vector<TransformParams> oldParams;
-            std::vector<TransformParams> newParams;
-            notes.reserve(ids.size());
-            oldParams.reserve(ids.size());
-            newParams.reserve(ids.size());
+            StepRecord step;
+            step.kind = (type == "scale_drift") ? StepRecord::Kind::Drift : StepRecord::Kind::Formant;
+            std::set<juce::int64> seen;
 
             for (const auto id : ids)
             {
+                if (!seen.insert(id).second)
+                    continue;
                 auto* note = project.findNoteById(id);
                 if (note == nullptr || note->isRest())
                 {
-                    rollbackActions(appliedActions);
+                    rollback();
                     return {400, makeErrorJson("Note ID not found: " + juce::String(id))};
                 }
-                const auto before = TransformParams::fromNote(*note);
-                auto after = before;
-                if (type == "scale_drift")
-                    after.pitchDrift = juce::jlimit(-10.0f, 10.0f, static_cast<float>(val));
-                else
-                    after.formantShift = juce::jlimit(-12.0f, 12.0f, static_cast<float>(val));
 
-                notes.push_back(note);
-                oldParams.push_back(before);
-                newParams.push_back(after);
+                if (type == "scale_drift")
+                {
+                    const float oldVal = note->getPitchDrift();
+                    const float newVal = juce::jlimit(-10.0f, 10.0f, static_cast<float>(val));
+                    note->setPitchDrift(newVal);
+                    step.floatEntries.push_back({id, oldVal, note->getPitchDrift()});
+                }
+                else
+                {
+                    const float oldVal = note->getFormantShift();
+                    const float newVal = juce::jlimit(-12.0f, 12.0f, static_cast<float>(val));
+                    note->setFormantShift(newVal);
+                    step.floatEntries.push_back({id, oldVal, note->getFormantShift()});
+                }
+
+                // Never call setMidiNote() here: preserves lastNonMacroMidiNote and macroPitchCenter.
+                note->markDirty();
+                note->markSynthDirty();
                 expandBounds(*note);
                 modifiedIds.insert(id);
             }
 
-            auto action = std::make_unique<PitchToolAction>(
-                &project, notes, std::move(oldParams), std::move(newParams));
-            action->redo();
-            appliedActions.push_back(std::move(action));
+            steps.push_back(std::move(step));
             anyRebuildNeeded = true;
+            curvesDirtyInBatch = true;
             anyResynthNeeded = true;
         }
         else if (type == "set_gain")
@@ -431,89 +860,169 @@ EngineResult NoteEditEngine::applyEditBatch(
             double gainDb = 0.0;
             if (!parseNumericValue(opObj->getProperty("value"), gainDb))
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("set_gain requires a finite numeric 'value' (dB).")};
             }
             const float clampedDb = juce::jlimit(-60.0f, 24.0f, static_cast<float>(gainDb));
 
-            std::vector<Note*> notes;
-            std::vector<float> oldVols;
-            std::vector<float> newVols;
-            std::vector<float> balances;
-            notes.reserve(ids.size());
+            std::vector<const Note*> constNotes;
+            std::set<juce::int64> seen;
+            StepRecord step;
+            step.kind = StepRecord::Kind::Gain;
 
             for (const auto id : ids)
             {
+                if (!seen.insert(id).second)
+                    continue;
                 auto* note = project.findNoteById(id);
                 if (note == nullptr || note->isRest())
                 {
-                    rollbackActions(appliedActions);
+                    rollback();
                     return {400, makeErrorJson("Note ID not found: " + juce::String(id))};
                 }
-                notes.push_back(note);
-                oldVols.push_back(note->getVolumeDb());
-                newVols.push_back(clampedDb);
-                balances.push_back(note->getSibilantBalance());
+                constNotes.push_back(note);
+                step.floatEntries.push_back({id, note->getVolumeDb(), clampedDb});
                 modifiedIds.insert(id);
             }
 
-            auto action = gainedit::noteGains(
-                project, notes, std::move(oldVols), std::move(newVols),
-                balances, balances, nullptr, "IPC Set Gain");
-            action->redo();
-            appliedActions.push_back(std::move(action));
+            const auto [firstSample, lastSample] = projectgain::noteGainSpan(project, constNotes);
+            step.gainFirstSample = firstSample;
+            step.gainLastSample = lastSample;
+
+            GainEditAction::applyChange(
+                project,
+                [&]() {
+                    for (const auto& entry : step.floatEntries)
+                    {
+                        if (auto* note = project.findNoteById(entry.id))
+                        {
+                            note->setVolumeDb(entry.newVal);
+                            note->setRenderedEdit(!note->isNeutralForOriginalWaveform());
+                        }
+                    }
+                },
+                firstSample,
+                lastSample);
+
+            steps.push_back(std::move(step));
         }
         else if (type == "split_at")
         {
             if (ids.size() != 1)
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("split_at requires exactly one note ID in 'ids'.")};
             }
             double splitSec = 0.0;
             if (!parseNumericValue(opObj->getProperty("value"), splitSec))
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("split_at requires a finite numeric 'value' (seconds).")};
+            }
+
+            if (curvesDirtyInBatch)
+            {
+                PitchCurveProcessor::rebuildBaseFromNotes(project);
+                curvesDirtyInBatch = false;
             }
 
             auto* note = project.findNoteById(ids[0]);
             if (note == nullptr || note->isRest())
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("Note ID not found: " + juce::String(ids[0]))};
             }
 
-            const double relativeSec = splitSec - project.getAudioData().timelineOffsetSeconds;
-            const int splitFrame = secondsToFrames(static_cast<float>(relativeSec));
+            const double relativeSec = splitSec - context.timelineOffsetSeconds;
+            const double splitFrameD = relativeSec * static_cast<double>(SAMPLE_RATE) / static_cast<double>(HOP_SIZE);
+            const int maxFrameBound = std::max(project.getAudioData().getNumFrames(), note->getEndFrame());
+            if (!std::isfinite(splitFrameD) || splitFrameD < 0.0 || splitFrameD > static_cast<double>(maxFrameBound))
+            {
+                rollback();
+                return {400, makeErrorJson("Cannot split note " + juce::String(ids[0]) +
+                                           " at " + juce::String(splitSec, 4) + "s (out of timeline bounds).")};
+            }
+            const int splitFrame = static_cast<int>(splitFrameD);
             expandBounds(*note);
 
-            PitchUndoManager collector;
-            collector.decorateAction = [&](std::unique_ptr<UndoableAction> act) -> std::unique_ptr<UndoableAction> {
-                if (act)
-                    appliedActions.push_back(std::move(act));
-                return nullptr;
-            };
+            const auto beforeSplit = project.getNotes();
+            const juce::int64 targetId = ids[0];
+            std::set<juce::int64> beforeIds;
+            for (const auto& n : beforeSplit)
+                beforeIds.insert(n.getId());
 
             NoteSplitter splitter;
             splitter.setProject(&project);
-            splitter.setUndoManager(&collector);
+            splitter.setUndoManager(nullptr);
             if (!splitter.splitNoteAtFrame(note, splitFrame))
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("Cannot split note " + juce::String(ids[0]) +
                                            " at " + juce::String(splitSec, 4) + "s (out of note bounds).")};
             }
 
-            modifiedIds.insert(ids[0]);
+            const auto& afterSplit = project.getNotes();
+            StepRecord step;
+            step.kind = StepRecord::Kind::Split;
+
+            bool foundOriginal = false;
+            for (const auto& n : beforeSplit)
+            {
+                if (n.getId() == targetId)
+                {
+                    step.originalNote = n;
+                    foundOriginal = true;
+                    break;
+                }
+            }
+            bool foundFirst = false;
+            bool foundSecond = false;
+            for (const auto& n : afterSplit)
+            {
+                if (n.getId() == targetId)
+                {
+                    step.firstNote = n;
+                    foundFirst = true;
+                }
+                else if (beforeIds.count(n.getId()) == 0)
+                {
+                    step.secondNote = n;
+                    foundSecond = true;
+                }
+            }
+            if (!foundOriginal || !foundFirst || !foundSecond)
+            {
+                rollback();
+                return {500, makeErrorJson("Internal error capturing split undo state.")};
+            }
+
+            collectNeighbourDiffs(
+                beforeSplit,
+                afterSplit,
+                {targetId, step.secondNote.getId()},
+                step.neighboursBefore,
+                step.neighboursAfter);
+
+            expandBounds(step.firstNote);
+            expandBounds(step.secondNote);
+            steps.push_back(std::move(step));
+            modifiedIds.insert(targetId);
             anyRebuildNeeded = true;
+            curvesDirtyInBatch = true;
+            anyNoteListChanged = true;
         }
         else if (type == "merge_ids")
         {
             if (ids.size() < 2)
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("merge_ids requires at least two note IDs in 'ids'.")};
+            }
+
+            if (curvesDirtyInBatch)
+            {
+                PitchCurveProcessor::rebuildBaseFromNotes(project);
+                curvesDirtyInBatch = false;
             }
 
             std::vector<std::pair<int, juce::int64>> ordered;
@@ -526,7 +1035,7 @@ EngineResult NoteEditEngine::applyEditBatch(
                 auto* note = project.findNoteById(id);
                 if (note == nullptr || note->isRest())
                 {
-                    rollbackActions(appliedActions);
+                    rollback();
                     return {400, makeErrorJson("Note ID not found: " + juce::String(id))};
                 }
                 ordered.emplace_back(note->getStartFrame(), id);
@@ -534,41 +1043,81 @@ EngineResult NoteEditEngine::applyEditBatch(
             }
             if (ordered.size() < 2)
             {
-                rollbackActions(appliedActions);
+                rollback();
                 return {400, makeErrorJson("merge_ids requires at least two distinct note IDs.")};
             }
             std::sort(ordered.begin(), ordered.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
 
-            PitchUndoManager collector;
-            collector.decorateAction = [&](std::unique_ptr<UndoableAction> act) -> std::unique_ptr<UndoableAction> {
-                if (act)
-                    appliedActions.push_back(std::move(act));
-                return nullptr;
-            };
-
             NoteSplitter splitter;
             splitter.setProject(&project);
-            splitter.setUndoManager(&collector);
+            splitter.setUndoManager(nullptr);
 
             const juce::int64 anchorId = ordered[0].second;
             for (size_t i = 1; i < ordered.size(); ++i)
             {
+                const juce::int64 secondId = ordered[i].second;
+                const auto beforeMerge = project.getNotes();
                 auto* first = project.findNoteById(anchorId);
-                auto* second = project.findNoteById(ordered[i].second);
+                auto* second = project.findNoteById(secondId);
                 if (first == nullptr || second == nullptr || !splitter.mergeNotes(first, second))
                 {
-                    rollbackActions(appliedActions);
+                    rollback();
                     return {400, makeErrorJson("Notes are not adjacent/mergeable for merge_ids.")};
                 }
+
+                const auto& afterMerge = project.getNotes();
+                StepRecord step;
+                step.kind = StepRecord::Kind::Merge;
+                bool foundFirst = false;
+                bool foundSecond = false;
+                bool foundMerged = false;
+                for (const auto& n : beforeMerge)
+                {
+                    if (n.getId() == anchorId)
+                    {
+                        step.firstNote = n;
+                        foundFirst = true;
+                    }
+                    else if (n.getId() == secondId)
+                    {
+                        step.secondNote = n;
+                        foundSecond = true;
+                    }
+                }
+                for (const auto& n : afterMerge)
+                {
+                    if (n.getId() == anchorId)
+                    {
+                        step.mergedNote = n;
+                        foundMerged = true;
+                        break;
+                    }
+                }
+                if (!foundFirst || !foundSecond || !foundMerged)
+                {
+                    rollback();
+                    return {500, makeErrorJson("Internal error capturing merge undo state.")};
+                }
+                collectNeighbourDiffs(
+                    beforeMerge,
+                    afterMerge,
+                    {anchorId, secondId},
+                    step.neighboursBefore,
+                    step.neighboursAfter);
+
+                expandBounds(step.mergedNote);
+                steps.push_back(std::move(step));
                 modifiedIds.insert(anchorId);
-                modifiedIds.insert(ordered[i].second);
+                modifiedIds.insert(secondId);
             }
             anyRebuildNeeded = true;
+            curvesDirtyInBatch = true;
+            anyNoteListChanged = true;
         }
         else
         {
-            rollbackActions(appliedActions);
+            rollback();
             return {400, makeErrorJson("Unsupported edit op type: " + type)};
         }
     }
@@ -582,21 +1131,19 @@ EngineResult NoteEditEngine::applyEditBatch(
         ? ("IPC " + opsArr->getReference(0).getProperty("type", "edit").toString())
         : "IPC Edit Batch";
 
-    if (undoManager != nullptr && !appliedActions.empty())
+    if (undoManager != nullptr && !steps.empty())
     {
-        auto composite = std::make_unique<CompositeUndoAction>(
-            project,
-            std::move(appliedActions),
-            undoName,
-            anyRebuildNeeded,
-            minDirtyFrame,
-            maxDirtyFrame,
-            onChanged);
-        undoManager->addAction(std::move(composite));
+        auto action = std::make_unique<IpcEditUndoAction>(
+            context.hostAlive,
+            context.resolveProject,
+            context.onChanged,
+            std::move(steps),
+            undoName);
+        undoManager->addAction(std::move(action));
     }
 
-    if (onChanged)
-        onChanged(anyResynthNeeded);
+    if (context.onChanged)
+        context.onChanged(project, anyNoteListChanged, anyResynthNeeded);
 
     auto res = std::make_unique<juce::DynamicObject>();
     res->setProperty("ok", true);
@@ -610,34 +1157,64 @@ EngineResult NoteEditEngine::applyQuantize(
     Project& project,
     PitchUndoManager* undoManager,
     const juce::var& requestJson,
-    std::function<void(bool needsResynthesis)> onChanged)
+    const EditContext& context)
 {
     auto* rootObj = requestJson.getDynamicObject();
     if (rootObj == nullptr)
         return {400, makeErrorJson("Request body must be a JSON object.")};
 
+    const bool hasCenter = rootObj->hasProperty("center_pct");
+    const bool hasDrift = rootObj->hasProperty("drift_pct");
+    if (!hasCenter && !hasDrift)
+        return {400, makeErrorJson("At least one of 'center_pct' or 'drift_pct' must be provided.")};
+
+    double centerPct = 0.0;
+    if (hasCenter)
+    {
+        if (!parseNumericValue(rootObj->getProperty("center_pct"), centerPct))
+            return {400, makeErrorJson("Field 'center_pct' must be a finite number (0-100).")};
+        centerPct = juce::jlimit(0.0, 100.0, centerPct);
+    }
+
+    double driftPct = 0.0;
+    if (hasDrift)
+    {
+        if (!parseNumericValue(rootObj->getProperty("drift_pct"), driftPct))
+            return {400, makeErrorJson("Field 'drift_pct' must be a finite number (0-100).")};
+        driftPct = juce::jlimit(0.0, 100.0, driftPct);
+    }
+
+    const bool hasNoteIds = rootObj->hasProperty("note_ids");
     std::vector<Note*> targetNotes;
-    const auto& noteIdsVar = rootObj->getProperty("note_ids");
-    if (!noteIdsVar.isVoid() && !noteIdsVar.isUndefined())
+    if (hasNoteIds)
     {
         std::vector<juce::int64> ids;
         juce::String idErr;
-        if (!parseIdArray(noteIdsVar, ids, idErr))
+        if (!parseIdArray(rootObj->getProperty("note_ids"), ids, idErr))
             return {400, makeErrorJson(idErr)};
 
-        if (!ids.empty())
+        if (ids.empty())
         {
-            for (const auto id : ids)
-            {
-                auto* note = project.findNoteById(id);
-                if (note == nullptr || note->isRest())
-                    return {400, makeErrorJson("Note ID not found: " + juce::String(id))};
-                targetNotes.push_back(note);
-            }
+            auto res = std::make_unique<juce::DynamicObject>();
+            res->setProperty("ok", true);
+            res->setProperty("notes_modified", 0);
+            res->setProperty("center_pct", hasCenter ? juce::var(centerPct) : juce::var());
+            res->setProperty("drift_pct", hasDrift ? juce::var(driftPct) : juce::var());
+            return {200, juce::var(res.release())};
+        }
+
+        std::set<juce::int64> seen;
+        for (const auto id : ids)
+        {
+            if (!seen.insert(id).second)
+                continue;
+            auto* note = project.findNoteById(id);
+            if (note == nullptr || note->isRest())
+                return {400, makeErrorJson("Note ID not found: " + juce::String(id))};
+            targetNotes.push_back(note);
         }
     }
-
-    if (targetNotes.empty())
+    else
     {
         for (auto& note : project.getNotes())
         {
@@ -647,9 +1224,9 @@ EngineResult NoteEditEngine::applyQuantize(
     }
 
     std::uint16_t scaleMask = 0x0FFFu;
-    const auto& scalePcsVar = rootObj->getProperty("scale_pcs");
-    if (!scalePcsVar.isVoid() && !scalePcsVar.isUndefined())
+    if (rootObj->hasProperty("scale_pcs"))
     {
+        const auto& scalePcsVar = rootObj->getProperty("scale_pcs");
         const auto* pcsArr = scalePcsVar.getArray();
         if (pcsArr == nullptr)
             return {400, makeErrorJson("Field 'scale_pcs' must be an array of pitch classes (0-11).")};
@@ -659,106 +1236,82 @@ EngineResult NoteEditEngine::applyQuantize(
             scaleMask = 0;
             for (const auto& pcVar : *pcsArr)
             {
-                if (!pcVar.isInt() && !pcVar.isInt64() && !pcVar.isDouble())
-                    return {400, makeErrorJson("Every entry in 'scale_pcs' must be an integer 0-11.")};
-                const int pc = static_cast<int>(pcVar);
-                if (pc < 0 || pc > 11)
-                    return {400, makeErrorJson("Pitch class out of range (expected 0-11): " + juce::String(pc))};
-                scaleMask |= static_cast<std::uint16_t>(1u << pc);
+                juce::int64 pc64 = 0;
+                if (!parseStrictInt64(pcVar, pc64))
+                    return {400, makeErrorJson("Every entry in 'scale_pcs' must be an exact integer 0-11.")};
+                if (pc64 < 0 || pc64 > 11)
+                    return {400, makeErrorJson("Pitch class out of range (expected 0-11): " + juce::String(pc64))};
+                scaleMask |= static_cast<std::uint16_t>(1u << static_cast<int>(pc64));
             }
         }
     }
 
-    double centerPct = 100.0;
-    const bool hasCenter = rootObj->hasProperty("center_pct");
-    if (hasCenter && !parseNumericValue(rootObj->getProperty("center_pct"), centerPct))
-        return {400, makeErrorJson("Field 'center_pct' must be a finite number (0-100).")};
-    centerPct = juce::jlimit(0.0, 100.0, centerPct);
-
-    double driftPct = 0.0;
-    const bool hasDrift = rootObj->hasProperty("drift_pct");
-    if (hasDrift && !parseNumericValue(rootObj->getProperty("drift_pct"), driftPct))
-        return {400, makeErrorJson("Field 'drift_pct' must be a finite number (0-100).")};
-    driftPct = juce::jlimit(0.0, 100.0, driftPct);
-
-    std::vector<float> oldMidis;
-    std::vector<float> newMidis;
-    std::vector<float> oldDrifts;
-    std::vector<float> newDrifts;
-    oldMidis.reserve(targetNotes.size());
-    newMidis.reserve(targetNotes.size());
-    oldDrifts.reserve(targetNotes.size());
-    newDrifts.reserve(targetNotes.size());
+    std::vector<QuantizeEntry> entries;
+    entries.reserve(targetNotes.size());
 
     const float centerStrength = static_cast<float>(centerPct);
     const float targetDrift = 1.0f - static_cast<float>(driftPct) / 100.0f;
 
     for (auto* note : targetNotes)
     {
-        const float currentMidi = note->getMidiNote();
-        const float sourceMidi = note->getLastNonMacroMidiNote();
-        const float snapped = snapMidiToPitchClassMask(sourceMidi, scaleMask);
-        const float correctedMidi = juce::jlimit(
-            static_cast<float>(MIN_MIDI_NOTE),
-            static_cast<float>(MAX_MIDI_NOTE),
-            snapped + (sourceMidi - snapped) * ((100.0f - centerStrength) / 100.0f));
+        QuantizeEntry e;
+        e.id = note->getId();
+        e.oldMidi = note->getMidiNote();
+        e.oldLastNonMacro = note->getLastNonMacroMidiNote();
+        e.oldPitchOffset = note->getPitchOffset();
+        e.oldMacroCenter = note->getMacroPitchCenter();
+        e.oldDrift = note->getPitchDrift();
 
-        oldMidis.push_back(currentMidi);
-        newMidis.push_back(hasCenter ? correctedMidi : currentMidi);
-        oldDrifts.push_back(note->getPitchDrift());
-        newDrifts.push_back(hasDrift ? targetDrift : note->getPitchDrift());
+        if (hasCenter)
+        {
+            const float sourceAdjusted = e.oldLastNonMacro + e.oldPitchOffset;
+            const float snapped = snapMidiToPitchClassMask(sourceAdjusted, scaleMask);
+            const float correctedAdjusted = juce::jlimit(
+                static_cast<float>(MIN_MIDI_NOTE),
+                static_cast<float>(MAX_MIDI_NOTE),
+                snapped + (sourceAdjusted - snapped) * ((100.0f - centerStrength) / 100.0f));
+            // Preserve pitchOffset so repeated quantize calls (e.g. 80% -> 0%) never drop it.
+            e.newPitchOffset = e.oldPitchOffset;
+            e.newMidi = correctedAdjusted - e.oldPitchOffset;
+            e.newMacroCenter = centerStrength;
+        }
+        else
+        {
+            e.newMidi = e.oldMidi;
+            e.newPitchOffset = e.oldPitchOffset;
+            e.newMacroCenter = e.oldMacroCenter;
+        }
+
+        e.newDrift = hasDrift ? targetDrift : e.oldDrift;
+        entries.push_back(e);
     }
 
     const float oldProjectCenter = project.getPitchCenter();
     const float newProjectCenter = hasCenter ? centerStrength : oldProjectCenter;
 
-    auto applyCallback = [&project, onChanged](float pitchCenterVal,
-                                               const std::vector<Note*>& notes) {
-        project.setPitchCenter(pitchCenterVal);
-        int minFrame = std::numeric_limits<int>::max();
-        int maxFrame = -1;
-        for (const auto* note : notes)
-        {
-            if (note != nullptr)
-            {
-                minFrame = std::min(minFrame, note->getStartFrame());
-                maxFrame = std::max(maxFrame, note->getEndFrame());
-            }
-        }
-        if (maxFrame < minFrame)
-            markAllNotesBounds(project, minFrame, maxFrame);
-        rebuildAndMarkDirty(project, minFrame, maxFrame);
-        if (onChanged)
-            onChanged(true);
-    };
-
-    if (!targetNotes.empty())
+    if (!entries.empty())
     {
-        auto action = std::make_unique<PitchCenterCorrectionAction>(
-            project,
-            targetNotes,
-            std::move(oldMidis),
-            std::move(newMidis),
-            std::move(oldDrifts),
-            std::move(newDrifts),
+        auto action = std::make_unique<IpcQuantizeUndoAction>(
+            context.hostAlive,
+            context.resolveProject,
+            context.onChanged,
+            std::move(entries),
             oldProjectCenter,
             newProjectCenter,
-            applyCallback);
-        action->redo();
-        for (auto* note : targetNotes)
-        {
-            if (hasCenter)
-                note->setMacroPitchCenter(centerStrength);
-        }
+            hasCenter,
+            hasDrift);
+        action->applyInitial();
         if (undoManager != nullptr)
             undoManager->addAction(std::move(action));
+        if (context.onChanged)
+            context.onChanged(project, false, true);
     }
 
     auto res = std::make_unique<juce::DynamicObject>();
     res->setProperty("ok", true);
     res->setProperty("notes_modified", static_cast<int>(targetNotes.size()));
-    res->setProperty("center_pct", centerPct);
-    res->setProperty("drift_pct", driftPct);
+    res->setProperty("center_pct", hasCenter ? juce::var(centerPct) : juce::var());
+    res->setProperty("drift_pct", hasDrift ? juce::var(driftPct) : juce::var());
     return {200, juce::var(res.release())};
 }
 

@@ -140,3 +140,51 @@ add_executable(HttpControlBridgeTests HttpControlBridgeTests.cpp
 target_link_libraries(HttpControlBridgeTests PRIVATE pitchnet_ipc pitchnet_core)
 target_compile_features(HttpControlBridgeTests PRIVATE cxx_std_17)
 add_test(NAME HttpControlBridgeTests COMMAND HttpControlBridgeTests)
+
+add_executable(ProcessorIpcTests ProcessorIpcTests.cpp)
+if(ARA_AVAILABLE)
+    target_sources(ProcessorIpcTests PRIVATE
+        ${ARA_SDK_PATH}/ARA_Library/PlugIn/ARAPlug.cpp
+        ${ARA_SDK_PATH}/ARA_Library/Dispatch/ARAPlugInDispatch.cpp
+        ${ARA_SDK_PATH}/ARA_Library/Utilities/ARAPitchInterpretation.cpp
+        ${ARA_SDK_PATH}/ARA_Library/Utilities/ARAChannelFormat.cpp)
+    target_include_directories(ProcessorIpcTests PRIVATE
+        ${ARA_SDK_PATH}
+        ${ARA_SDK_PATH}/ARA_API
+        ${ARA_SDK_PATH}/ARA_Library)
+    target_compile_definitions(ProcessorIpcTests PRIVATE JucePlugin_Enable_ARA=1)
+endif()
+target_link_libraries(ProcessorIpcTests PRIVATE PitchNetPlugin pitchnet_ipc pitchnet_ui pitchnet_core)
+target_compile_features(ProcessorIpcTests PRIVATE cxx_std_17)
+target_compile_definitions(ProcessorIpcTests PRIVATE
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_APPLICATION_NAME_STRING="PitchNet"
+    JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}"
+    JucePlugin_Name="PitchNet"
+    JucePlugin_Manufacturer="Session Loops"
+    JucePlugin_ManufacturerCode=0x534c5053
+    JucePlugin_PluginCode=0x50544531
+    JucePlugin_Version=1.0.5
+    JucePlugin_VersionCode=0x10005
+    JucePlugin_VersionString="1.0.5"
+    JucePlugin_Desc="PitchNet"
+    JucePlugin_IsSynth=0
+    JucePlugin_WantsMidiInput=0
+    JucePlugin_ProducesMidiOutput=0
+    JucePlugin_IsMidiEffect=0
+    JucePlugin_EditorRequiresKeyboardFocus=1
+    JucePlugin_CFBundleIdentifier=com.sessionloops.pitchnet
+    JucePlugin_ARAFactoryID="com.sessionloops.pitchnet.arafactory.1.0.5"
+    JucePlugin_ARADocumentArchiveID="com.sessionloops.pitchnet.aradocumentarchive.1"
+    JucePlugin_ARACompatibleArchiveIDs=""
+    JucePlugin_ARAContentTypes=1
+    JucePlugin_ARATransformationFlags=0)
+if(APPLE AND ONNXRUNTIME_LIBRARY)
+    get_filename_component(_pitchnet_ort_dir "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+    set_target_properties(ProcessorIpcTests PROPERTIES BUILD_RPATH "${_pitchnet_ort_dir}")
+    # OnnxRuntime.cpp loads ../Frameworks/libonnxruntime.dylib relative to the binary parent dir.
+    add_custom_command(TARGET ProcessorIpcTests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Frameworks"
+        COMMAND ${CMAKE_COMMAND} -E create_symlink "${ONNXRUNTIME_LIBRARY}" "${CMAKE_BINARY_DIR}/Frameworks/libonnxruntime.dylib")
+endif()
+add_test(NAME ProcessorIpcTests COMMAND ProcessorIpcTests)

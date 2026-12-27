@@ -180,7 +180,9 @@ public:
 
   // Real-time processor access
   RealtimePitchProcessor &getRealtimeProcessor() { return realtimeProcessor; }
-  double getHostSampleRate() const { return hostSampleRate; }
+  double getHostSampleRate() const noexcept {
+    return hostSampleRate.load(std::memory_order_relaxed);
+  }
 
 #if JucePlugin_Enable_ARA
   juce::AudioProcessorARAExtension *getARAClientExtensions();
@@ -477,7 +479,7 @@ private:
   int lastEditorHeight = 0;
   std::shared_ptr<HostUiSyncState> hostUiSyncState =
       std::make_shared<HostUiSyncState>();
-  double hostSampleRate = 44100.0;
+  std::atomic<double> hostSampleRate{44100.0};
 
   juce::String pendingStateJson;
   std::unique_ptr<EditorController> araAnalysisController;
@@ -677,6 +679,7 @@ private:
   static constexpr int PLUGIN_STATE_VERSION = 1;
 
   friend class pitchnet::ipc::ProcessorIpcBridge;
+  mutable juce::SpinLock hostTrackNameLock;
   juce::String hostTrackName;
   std::unique_ptr<pitchnet::ipc::ProcessorIpcBridge> ipcBridge;
 

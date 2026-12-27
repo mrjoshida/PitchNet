@@ -3,6 +3,8 @@
 #include "../JuceHeader.h"
 #include "../Models/Project.h"
 
+#include <cmath>
+
 namespace pitchnet::ipc
 {
 
@@ -15,6 +17,31 @@ struct InstanceMetadata
     juce::String format = "Unknown";
     double sampleRate = 44100.0;
 };
+
+inline bool parseStrictInt64(const juce::var& value, juce::int64& out)
+{
+    if (value.isBool() || value.isVoid() || value.isUndefined() ||
+        value.isString() || value.isArray() || value.isObject())
+        return false;
+
+    if (value.isInt() || value.isInt64())
+    {
+        out = static_cast<juce::int64>(value);
+        return true;
+    }
+
+    if (value.isDouble())
+    {
+        const double d = static_cast<double>(value);
+        constexpr double kMaxExactInt = 9007199254740992.0; // 2^53
+        if (!std::isfinite(d) || std::trunc(d) != d || d < -kMaxExactInt || d > kMaxExactInt)
+            return false;
+        out = static_cast<juce::int64>(d);
+        return true;
+    }
+
+    return false;
+}
 
 inline juce::String keyRootToName(int root)
 {
