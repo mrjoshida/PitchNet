@@ -586,6 +586,7 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
                 processor.requestCapturedAudioAnalysis(slice, static_cast<double>(rate), timelineOffsetSec);
                 return {true, "reanalysis_triggered", {}};
             }
+            return {false, {}, "Requested sample range lies outside recorded audio."};
         }
     }
 

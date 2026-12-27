@@ -461,7 +461,11 @@ private:
         }
 
         if (!anyMatched)
+        {
+            if (applyProjectCenter)
+                project->setPitchCenter(isRedo ? newProjectCenter : oldProjectCenter);
             return;
+        }
 
         if (applyProjectCenter)
             project->setPitchCenter(isRedo ? newProjectCenter : oldProjectCenter);
@@ -781,10 +785,11 @@ EngineResult NoteEditEngine::applyEditBatch(
         if (type == "move_pitch")
         {
             double deltaSt = 0.0;
-            if (!parseNumericValue(opObj->getProperty("value"), deltaSt))
+            if (!parseNumericValue(opObj->getProperty("value"), deltaSt) ||
+                std::abs(deltaSt) > 120.0)
             {
                 rollback();
-                return {400, makeErrorJson("move_pitch requires a finite numeric 'value' (semitones).")};
+                return {400, makeErrorJson("move_pitch requires a finite numeric 'value' in [-120, 120] semitones.")};
             }
 
             StepRecord step;

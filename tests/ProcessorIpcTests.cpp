@@ -1,3 +1,10 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#endif
+
 #include "../Source/IPC/httplib.h"
 #include "../Source/Models/Project.h"
 #include "../Source/Plugin/PluginProcessor.h"
@@ -461,14 +468,19 @@ int main()
                 cli.set_read_timeout(5, 0);
                 auto n0 = cli.Get("/notes");
                 const auto id0 = static_cast<juce::int64>(parseJson(n0->body).getArray()->getReference(0).getProperty("id", 0));
-                auto e2 = cli.Post(
-                    "/notes/edit",
-                    "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(id0) + "],\"value\":3.0}]}",
-                    "application/json");
-                auto nAfter = cli.Get("/notes");
-                hlOk.store(e2 != nullptr && e2->status == 200 &&
-                           nAfter != nullptr && nAfter->status == 200 &&
-                           static_cast<int>(parseJson(nAfter->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 72);
+                    auto e2 = cli.Post(
+                        "/notes/edit",
+                        "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(id0) + "],\"value\":3.0}]}",
+                        "application/json");
+                    auto capOor = cli.Post(
+                        "/capture/regions",
+                        "{\"start_sample\":5000000,\"end_sample\":5001000}",
+                        "application/json");
+                    auto nAfter = cli.Get("/notes");
+                    hlOk.store(e2 != nullptr && e2->status == 200 &&
+                               capOor != nullptr && capOor->status == 409 &&
+                               nAfter != nullptr && nAfter->status == 200 &&
+                               static_cast<int>(parseJson(nAfter->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 72);
                 hlDone.store(true);
             });
             waitOnMessageThread([&]() { return hlDone.load(); }, 10000);
@@ -547,7 +559,8 @@ int main()
         CHECK(rt.processBlock(inBuf, outBuf, &playPos));
         CHECK(std::abs(outBuf.getSample(0, 16) - 0.25f) < 0.001f);
 
-        // 44.1k -> 48k SRC path
+        // 44.1k -> 48k SRC path + processBlock() sample output check (clear first to skip crossfade)
+        rt.setProject(nullptr);
         juce::AudioBuffer<float> snap44(1, 441);
         snap44.clear();
         for (int i = 0; i < 441; ++i)
@@ -555,6 +568,13 @@ int main()
         rt.setAudioSnapshot(snap44, 44100);
         rt.waitForPendingUpdate();
         CHECK(rt.isReady());
+        inBuf.clear();
+        outBuf.clear();
+        juce::AudioBuffer<float> in256(1, 256), out256(1, 256);
+        in256.clear();
+        out256.clear();
+        CHECK(rt.processBlock(in256, out256, &playPos));
+        CHECK(std::abs(out256.getSample(0, 200) - 0.5f) < 0.02f);
 
         // Clearing via setProject(nullptr) or invalid rate fails closed
         rt.setAudioSnapshot(snap, 0);

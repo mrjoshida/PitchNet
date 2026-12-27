@@ -204,6 +204,9 @@ public:
   bool hasCachedProjectAtomic() const noexcept {
     return atomicHasCachedProject.load(std::memory_order_relaxed);
   }
+  bool hasHydratedProjectAtomic() const noexcept {
+    return atomicHasHydratedProject.load(std::memory_order_relaxed);
+  }
   void refreshAtomicHasCachedProject() noexcept;
   void updateHeadlessAudioSnapshot(const Project *project);
   void setAraDocumentController(PitchNetDocumentController *dc);
@@ -722,6 +725,7 @@ private:
   juce::String hostTrackName;
   std::atomic<bool> atomicHasEditor{false};
   std::atomic<bool> atomicHasCachedProject{false};
+  std::atomic<bool> atomicHasHydratedProject{false};
   struct HeadlessAudioSnapshot {
     juce::AudioBuffer<float> waveform;
     int sampleRate = 0;

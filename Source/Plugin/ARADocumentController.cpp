@@ -500,15 +500,17 @@ bool PitchNetPlaybackRenderer::renderProcessedRegions(
       if (it != readers.end()) {
         AraResamplingState *rawStatePtr =
             rawState != rawResamplingStates.end() ? &rawState->second : nullptr;
-        tempBuffer->clear();
-        if (readPlaybackRegionIntoBlock(region, *it->second, sampleRate,
-                                        timeInSamples, *tempBuffer,
-                                        rawStatePtr)) {
-          for (int ch = 0; ch < std::min(buffer.getNumChannels(),
-                                         tempBuffer->getNumChannels());
-               ++ch)
-            buffer.addFrom(ch, 0, *tempBuffer, ch, 0, numSamples);
-          renderedRegion = true;
+        if (tempBuffer != nullptr && tempBuffer->getNumSamples() >= numSamples) {
+          tempBuffer->clear();
+          if (readPlaybackRegionIntoBlock(region, *it->second, sampleRate,
+                                          timeInSamples, *tempBuffer,
+                                          rawStatePtr)) {
+            for (int ch = 0; ch < std::min(buffer.getNumChannels(),
+                                           tempBuffer->getNumChannels());
+                 ++ch)
+              buffer.addFrom(ch, 0, *tempBuffer, ch, 0, numSamples);
+            renderedRegion = true;
+          }
         }
       }
     }
@@ -663,8 +665,10 @@ void PitchNetEditorRenderer::prepareToPlay(
   // Readers may have appeared. Release last, after every reader is in place, so
   // a render thread that observes the new generation also observes the readers.
   readerConfigGeneration.fetch_add(1, std::memory_order_release);
-  if (auto *docCtrl = getDocController())
+  if (auto *docCtrl = getDocController()) {
     docCtrl->drainPendingDescriptorRefreshes();
+    docCtrl->flushPendingAraRegionProjects();
+  }
 }
 
 void PitchNetEditorRenderer::ensureReaderFor(juce::ARAPlaybackRegion *region) {
@@ -743,8 +747,10 @@ void PitchNetEditorRenderer::configure() {
   // prepareToPlay() bumps it too, but a preview requested after that point is
   // only rescued from here.
   readerConfigGeneration.fetch_add(1, std::memory_order_release);
-  if (auto *docCtrl = getDocController())
+  if (auto *docCtrl = getDocController()) {
     docCtrl->drainPendingDescriptorRefreshes();
+    docCtrl->flushPendingAraRegionProjects();
+  }
 }
 
 void PitchNetEditorRenderer::releaseResources() {
@@ -1367,6 +1373,11 @@ PitchNetDocumentController::~PitchNetDocumentController() {
   mainComponent = nullptr;
   realtimeProcessor.store(nullptr, std::memory_order_release);
   currentAudioSource = nullptr;
+  {
+    std::lock_guard<std::mutex> ctrlLock(controllerLifetime->mutex);
+    controllerLifetime->alive.store(false, std::memory_order_release);
+    controllerLifetime->controller = nullptr;
+  }
   std::vector<std::shared_ptr<AraProcessorRegistration>> regs;
   {
     const juce::ScopedLock lock(registeredProcessorsLock);
@@ -1379,8 +1390,8 @@ PitchNetDocumentController::~PitchNetDocumentController() {
     if (!reg)
       continue;
     std::lock_guard<std::recursive_mutex> lk(reg->lifecycleMutex);
-    if (reg->boundController == this)
-      reg->boundController = nullptr;
+    if (reg->boundController == controllerLifetime)
+      reg->boundController.reset();
     if (reg->alive.load(std::memory_order_acquire) && reg->processor != nullptr)
       reg->processor->detachAraDocumentController(this);
   }
@@ -1393,7 +1404,9 @@ PitchNetDocumentController::~PitchNetDocumentController() {
     analysisJoinerThread.join();
 }
 
-void PitchNetDocumentController::setMainComponent(IMainView *mc) {
+void PitchNetDocumentController::setMainComponent(IMainView *mc,
+                                                  bool restorePending) {
+  IMainView *previousMain = mainComponent;
   if (mc == nullptr && mainComponent != nullptr) {
     stopAnalysisThread();
     currentAudioSource = nullptr;
@@ -1405,7 +1418,7 @@ void PitchNetDocumentController::setMainComponent(IMainView *mc) {
     // A new editor has no chords yet, though the refresh saw no change.
     pushHostChordsToEditor();
   }
-  if (mainComponent != nullptr) {
+  if (mainComponent != nullptr && restorePending && previousMain == nullptr) {
     juce::MemoryBlock pendingCopy;
     bool hasCallback = false;
     {
@@ -1430,13 +1443,19 @@ void PitchNetDocumentController::setPersistenceCallbacks(
     std::function<bool(const void *, size_t)> restoreProjectState) {
   std::function<bool(const void *, size_t)> restoreCopy;
   juce::MemoryBlock pendingCopy;
-  bool ownerIsStub = false;
+  std::uint64_t pendingSerial = 0;
+  std::shared_ptr<AraProcessorRegistration> ownerReg;
   {
     const juce::ScopedLock lock(registeredProcessorsLock);
-    if (owningRegistration && owningRegistration->alive.load(std::memory_order_acquire) &&
-        owningRegistration->processor != nullptr) {
+    ownerReg = owningRegistration;
+  }
+  bool ownerIsStub = false;
+  if (ownerReg) {
+    std::lock_guard<std::recursive_mutex> lk(ownerReg->lifecycleMutex);
+    if (ownerReg->alive.load(std::memory_order_acquire) &&
+        ownerReg->processor != nullptr) {
       ownerIsStub = isPlaybackOnlyStubRank(
-          processorOwnershipRank(owningRegistration->processor));
+          processorOwnershipRank(ownerReg->processor));
     }
   }
   {
@@ -1447,12 +1466,14 @@ void PitchNetDocumentController::setPersistenceCallbacks(
         pendingRestoredProjectData.getSize() > 0) {
       restoreCopy = restoreProjectStateCallback;
       pendingCopy = pendingRestoredProjectData;
+      pendingSerial = pendingRestoredProjectSerial;
     }
   }
   if (restoreCopy && pendingCopy.getSize() > 0) {
     if (restoreCopy(pendingCopy.getData(), pendingCopy.getSize())) {
       const juce::ScopedLock lock(persistenceLock);
-      pendingRestoredProjectData.setSize(0);
+      if (pendingRestoredProjectSerial == pendingSerial)
+        pendingRestoredProjectData.setSize(0);
     }
   }
 }
@@ -1551,8 +1572,16 @@ void PitchNetDocumentController::flushPendingAraRegionProjects() {
 
   if (!remaining.empty()) {
     const juce::ScopedLock lock(persistenceLock);
-    for (auto &item : remaining)
-      pendingRestoredRegionProjects.push_back(std::move(item));
+    for (auto &item : remaining) {
+      const bool hasNewer = std::any_of(
+          pendingRestoredRegionProjects.begin(),
+          pendingRestoredRegionProjects.end(),
+          [&item](const PendingAraRegionProject &existing) {
+            return existing.regionKey == item.regionKey;
+          });
+      if (!hasNewer)
+        pendingRestoredRegionProjects.push_back(std::move(item));
+    }
   }
 }
 
@@ -1629,7 +1658,7 @@ int PitchNetDocumentController::processorOwnershipRank(
     rank += 100;
   if (processor->isEditorView() || processor->isEditorRenderer())
     rank += 20;
-  if (processor->hasCachedProjectAtomic())
+  if (processor->hasHydratedProjectAtomic())
     rank += 10;
   if (processor->isPlaybackRenderer())
     rank += 1;
@@ -1749,24 +1778,35 @@ void PitchNetDocumentController::setOwningProcessor(
     return;
   }
 
-  bool becameOwner = false;
+  int incomingRank = -1;
+  {
+    std::lock_guard<std::recursive_mutex> lk(reg->lifecycleMutex);
+    if (reg->alive.load(std::memory_order_acquire) && reg->processor != nullptr)
+      incomingRank = processorOwnershipRank(reg->processor);
+  }
+
+  std::shared_ptr<AraProcessorRegistration> currentOwner;
   {
     const juce::ScopedLock lock(registeredProcessorsLock);
     if (std::find(registeredProcessors.begin(), registeredProcessors.end(),
                   reg) == registeredProcessors.end())
       registeredProcessors.push_back(reg);
-    const int incomingRank =
-        (reg->alive.load(std::memory_order_acquire) && reg->processor != nullptr)
-            ? processorOwnershipRank(reg->processor)
-            : -1;
-    const int currentRank =
-        (owningRegistration && owningRegistration != reg &&
-         owningRegistration->alive.load(std::memory_order_acquire) &&
-         owningRegistration->processor != nullptr)
-            ? processorOwnershipRank(owningRegistration->processor)
-            : -1;
+    currentOwner = owningRegistration;
+  }
+
+  int currentRank = -1;
+  if (currentOwner && currentOwner != reg) {
+    std::lock_guard<std::recursive_mutex> lk(currentOwner->lifecycleMutex);
+    if (currentOwner->alive.load(std::memory_order_acquire) &&
+        currentOwner->processor != nullptr)
+      currentRank = processorOwnershipRank(currentOwner->processor);
+  }
+
+  bool becameOwner = false;
+  {
+    const juce::ScopedLock lock(registeredProcessorsLock);
     if (!owningRegistration || owningRegistration == reg ||
-        incomingRank > currentRank) {
+        (owningRegistration == currentOwner && incomingRank > currentRank)) {
       owningRegistration = reg;
       becameOwner = true;
     }
@@ -1782,8 +1822,7 @@ void PitchNetDocumentController::releaseOwningProcessor(
   if (!reg)
     return;
 
-  std::shared_ptr<AraProcessorRegistration> replacement;
-  bool shouldClear = false;
+  std::vector<std::shared_ptr<AraProcessorRegistration>> candidates;
   {
     const juce::ScopedLock lock(registeredProcessorsLock);
     if (owningRegistration == reg) {
@@ -1791,21 +1830,35 @@ void PitchNetDocumentController::releaseOwningProcessor(
     } else if (owningRegistration != nullptr) {
       return;
     }
+    candidates = registeredProcessors;
+  }
 
-    int bestRank = -1;
-    for (const auto &candidate : registeredProcessors) {
-      if (!candidate || candidate == reg ||
-          !candidate->alive.load(std::memory_order_acquire) ||
-          candidate->processor == nullptr)
-        continue;
-      const int rank = processorOwnershipRank(candidate->processor);
-      if (!replacement || rank > bestRank) {
-        replacement = candidate;
-        bestRank = rank;
-      }
+  std::shared_ptr<AraProcessorRegistration> replacement;
+  int bestRank = -1;
+  for (const auto &candidate : candidates) {
+    if (!candidate || candidate == reg)
+      continue;
+    std::lock_guard<std::recursive_mutex> lk(candidate->lifecycleMutex);
+    if (!candidate->alive.load(std::memory_order_acquire) ||
+        candidate->processor == nullptr)
+      continue;
+    const int rank = processorOwnershipRank(candidate->processor);
+    if (!replacement || rank > bestRank) {
+      replacement = candidate;
+      bestRank = rank;
     }
-    owningRegistration = replacement;
-    shouldClear = !replacement;
+  }
+
+  bool shouldClear = false;
+  {
+    const juce::ScopedLock lock(registeredProcessorsLock);
+    if (!owningRegistration) {
+      if (replacement && replacement->alive.load(std::memory_order_acquire))
+        owningRegistration = replacement;
+      else
+        replacement.reset();
+      shouldClear = !replacement;
+    }
   }
 
   if (replacement) {
@@ -1846,39 +1899,57 @@ void PitchNetDocumentController::releaseEditorProcessor(
     const std::shared_ptr<AraProcessorRegistration> &reg) {
   if (!reg)
     return;
-  const juce::ScopedLock lock(registeredProcessorsLock);
-  if (editorRegistration == reg)
-    editorRegistration.reset();
-  if (!editorRegistration) {
-    for (const auto &candidate : registeredProcessors) {
-      if (candidate && candidate != reg &&
-          candidate->alive.load(std::memory_order_acquire) &&
-          candidate->processor != nullptr &&
-          candidate->processor->hasEditorOpenAtomic()) {
-        editorRegistration = candidate;
-        break;
-      }
+  std::vector<std::shared_ptr<AraProcessorRegistration>> candidates;
+  {
+    const juce::ScopedLock lock(registeredProcessorsLock);
+    if (editorRegistration == reg)
+      editorRegistration.reset();
+    if (editorRegistration)
+      return;
+    candidates = registeredProcessors;
+  }
+  std::shared_ptr<AraProcessorRegistration> replacement;
+  for (const auto &candidate : candidates) {
+    if (!candidate || candidate == reg)
+      continue;
+    std::lock_guard<std::recursive_mutex> lk(candidate->lifecycleMutex);
+    if (candidate->alive.load(std::memory_order_acquire) &&
+        candidate->processor != nullptr &&
+        candidate->processor->hasEditorOpenAtomic()) {
+      replacement = candidate;
+      break;
     }
+  }
+  if (replacement) {
+    const juce::ScopedLock lock(registeredProcessorsLock);
+    if (!editorRegistration &&
+        replacement->alive.load(std::memory_order_acquire))
+      editorRegistration = replacement;
   }
 }
 
-PitchNetAudioProcessor *PitchNetDocumentController::getEditorProcessor() const {
+std::shared_ptr<AraProcessorRegistration>
+PitchNetDocumentController::getEditorRegistration() const {
   const juce::ScopedLock lock(registeredProcessorsLock);
-  if (editorRegistration &&
-      editorRegistration->alive.load(std::memory_order_acquire))
-    return editorRegistration->processor;
-  return nullptr;
+  return editorRegistration;
 }
 
 std::shared_ptr<AraProcessorRegistration>
 PitchNetDocumentController::getRegionCanvasRegistration() const {
-  const juce::ScopedLock lock(registeredProcessorsLock);
-  if (editorRegistration &&
-      editorRegistration->alive.load(std::memory_order_acquire) &&
-      editorRegistration->processor != nullptr &&
-      editorRegistration->processor->hasEditorOpenAtomic())
-    return editorRegistration;
-  return owningRegistration;
+  std::shared_ptr<AraProcessorRegistration> ed;
+  std::shared_ptr<AraProcessorRegistration> own;
+  {
+    const juce::ScopedLock lock(registeredProcessorsLock);
+    ed = editorRegistration;
+    own = owningRegistration;
+  }
+  if (ed) {
+    std::lock_guard<std::recursive_mutex> lk(ed->lifecycleMutex);
+    if (ed->alive.load(std::memory_order_acquire) && ed->processor != nullptr &&
+        ed->processor->hasEditorOpenAtomic())
+      return ed;
+  }
+  return own;
 }
 
 std::shared_ptr<AraProcessorRegistration>
@@ -1888,49 +1959,51 @@ PitchNetDocumentController::findRegistrationForModificationKey(
     return nullptr;
 
   const auto regs = snapshotRegisteredProcessors();
-  const auto pickBest =
-      [&](bool requireHydrated) -> std::shared_ptr<AraProcessorRegistration> {
-    std::shared_ptr<AraProcessorRegistration> best;
-    std::uint64_t bestEpoch = 0;
-    int bestTie = -1;
-    for (const auto &reg : regs) {
-      if (!reg)
-        continue;
-      std::lock_guard<std::recursive_mutex> lk(reg->lifecycleMutex);
-      auto *p = reg->processor;
-      if (!reg->alive.load(std::memory_order_acquire) || p == nullptr)
-        continue;
-      const bool isActiveKey = (p->getActiveAraRegionKey() == liveKey);
-      const bool hasProj = p->hasAraRegionProject(liveKey);
-      if (!isActiveKey && !hasProj)
-        continue;
-      if (requireHydrated && p->araRegionProjectNeedsSourceHydration(liveKey))
-        continue;
-      const auto epoch = p->getAraRegionEditEpoch(liveKey);
-      const int tie = (p->hasEditorOpenAtomic() ? 2 : 0) + (isActiveKey ? 1 : 0);
-      if (!best || epoch > bestEpoch || (epoch == bestEpoch && tie > bestTie)) {
-        best = reg;
-        bestEpoch = epoch;
-        bestTie = tie;
-      }
+  std::shared_ptr<AraProcessorRegistration> best;
+  std::uint64_t bestEpoch = 0;
+  int bestHydrated = -1;
+  int bestTie = -1;
+  for (const auto &reg : regs) {
+    if (!reg)
+      continue;
+    std::lock_guard<std::recursive_mutex> lk(reg->lifecycleMutex);
+    auto *p = reg->processor;
+    if (!reg->alive.load(std::memory_order_acquire) || p == nullptr)
+      continue;
+    const bool isActiveKey = (p->getActiveAraRegionKey() == liveKey);
+    const bool hasProj = p->hasAraRegionProject(liveKey);
+    if (!isActiveKey && !hasProj)
+      continue;
+    const auto epoch = p->getAraRegionEditEpoch(liveKey);
+    const int hydrated =
+        !p->araRegionProjectNeedsSourceHydration(liveKey) ? 1 : 0;
+    const int tie = (p->hasEditorOpenAtomic() ? 2 : 0) + (isActiveKey ? 1 : 0);
+    if (!best || epoch > bestEpoch ||
+        (epoch == bestEpoch && hydrated > bestHydrated) ||
+        (epoch == bestEpoch && hydrated == bestHydrated && tie > bestTie)) {
+      best = reg;
+      bestEpoch = epoch;
+      bestHydrated = hydrated;
+      bestTie = tie;
     }
-    return best;
-  };
-
-  if (auto p = pickBest(true))
-    return p;
-  return pickBest(false);
+  }
+  return best;
 }
 
 std::shared_ptr<AraProcessorRegistration>
 PitchNetDocumentController::findRegistrationForRegion(
     const juce::ARAPlaybackRegion *region) const {
+  size_t regCount = 0;
+  {
+    const juce::ScopedLock lock(registeredProcessorsLock);
+    regCount = registeredProcessors.size();
+  }
   if (region != nullptr) {
     const auto liveKey = pitchnetRegionKey(*region);
     const auto regs = snapshotRegisteredProcessors();
     std::shared_ptr<AraProcessorRegistration> bestOwner;
-    int bestOwnerRank = -1;
     std::uint64_t bestOwnerEpoch = 0;
+    int bestOwnerRank = -1;
     for (const auto &reg : regs) {
       if (!reg)
         continue;
@@ -1947,11 +2020,11 @@ PitchNetDocumentController::findRegistrationForRegion(
             !p->araRegionProjectNeedsSourceHydration(liveKey))
                ? 50
                : 0);
-      if (!bestOwner || rank > bestOwnerRank ||
-          (rank == bestOwnerRank && epoch > bestOwnerEpoch)) {
+      if (!bestOwner || epoch > bestOwnerEpoch ||
+          (epoch == bestOwnerEpoch && rank > bestOwnerRank)) {
         bestOwner = reg;
-        bestOwnerRank = rank;
         bestOwnerEpoch = epoch;
+        bestOwnerRank = rank;
       }
     }
     if (bestOwner)
@@ -1959,6 +2032,11 @@ PitchNetDocumentController::findRegistrationForRegion(
     if (auto reg = findRegistrationForModificationKey(liveKey))
       return reg;
   }
+  const bool multiSequence =
+      currentDocument != nullptr &&
+      currentDocument->getRegionSequences<juce::ARARegionSequence>().size() > 1;
+  if (regCount > 1 || multiSequence)
+    return nullptr;
   return getRegionCanvasRegistration();
 }
 
@@ -2319,6 +2397,7 @@ void PitchNetDocumentController::didEnableAudioSourceSamplesAccess(
   currentDocument = document;
 
   drainPendingDescriptorRefreshes();
+  flushPendingAraRegionProjects();
 
   bool notifiedAny = false;
   auto regs = snapshotRegisteredProcessors();
@@ -2544,6 +2623,7 @@ void PitchNetDocumentController::didEndEditing(juce::ARADocument *document) {
   // refresh only notifies the editor when the result actually changed.
   refreshHostMusicalTimeline();
   drainPendingDescriptorRefreshes();
+  flushPendingAraRegionProjects();
 
   if (currentPlaybackRegion != nullptr) {
     if (auto reg = findRegistrationForRegion(currentPlaybackRegion)) {
@@ -2633,9 +2713,11 @@ void PitchNetDocumentController::willDestroyAudioModification(
 
   if (currentPlaybackRegion != nullptr &&
       currentPlaybackRegion->getAudioModification() == audioModification) {
-    if (previewState.previewedRegion.load() == currentPlaybackRegion)
-      previewState.previewedRegion.store(nullptr);
     currentPlaybackRegion = nullptr;
+  }
+  for (auto *region : audioModification->getPlaybackRegions<juce::ARAPlaybackRegion>()) {
+    auto *expected = region;
+    previewState.previewedRegion.compare_exchange_strong(expected, nullptr);
   }
   currentPlaybackRegions.erase(
       std::remove_if(currentPlaybackRegions.begin(),
@@ -2735,10 +2817,12 @@ void PitchNetDocumentController::willRemovePlaybackRegionFromAudioModification(
 
   deferredRegionUpdates.erase(std::remove(deferredRegionUpdates.begin(),
       deferredRegionUpdates.end(), playbackRegion), deferredRegionUpdates.end());
-  if (playbackRegion == currentPlaybackRegion) {
-    previewState.previewedRegion.store(nullptr);
-    currentPlaybackRegion = nullptr;
+  {
+    auto *expected = playbackRegion;
+    previewState.previewedRegion.compare_exchange_strong(expected, nullptr);
   }
+  if (playbackRegion == currentPlaybackRegion)
+    currentPlaybackRegion = nullptr;
   currentPlaybackRegions.erase(std::remove(currentPlaybackRegions.begin(),
                                            currentPlaybackRegions.end(),
                                            playbackRegion),
@@ -2816,10 +2900,12 @@ void PitchNetDocumentController::willDestroyPlaybackRegion(
     juce::ARAPlaybackRegion *playbackRegion) {
   deferredRegionUpdates.erase(std::remove(deferredRegionUpdates.begin(),
       deferredRegionUpdates.end(), playbackRegion), deferredRegionUpdates.end());
-  if (playbackRegion == currentPlaybackRegion) {
-    previewState.previewedRegion.store(nullptr);
-    currentPlaybackRegion = nullptr;
+  {
+    auto *expected = playbackRegion;
+    previewState.previewedRegion.compare_exchange_strong(expected, nullptr);
   }
+  if (playbackRegion == currentPlaybackRegion)
+    currentPlaybackRegion = nullptr;
   {
     auto regs = snapshotRegisteredProcessors();
     if (auto fallback = getRegionCanvasRegistration();
@@ -3193,15 +3279,38 @@ bool PitchNetDocumentController::doRestoreObjectsFromStream(
 
       restoreProjectStateToDocument(data.getData(), data.getSize());
 
-      if (restoreProjectStateCallback)
-        restoreProjectStateCallback(data.getData(), data.getSize());
-      else if (mainComponent) {
+      std::shared_ptr<AraProcessorRegistration> ownerReg;
+      {
+        const juce::ScopedLock lock(registeredProcessorsLock);
+        ownerReg = owningRegistration;
+      }
+      bool ownerIsStub = false;
+      if (ownerReg) {
+        std::lock_guard<std::recursive_mutex> lk(ownerReg->lifecycleMutex);
+        if (ownerReg->alive.load(std::memory_order_acquire) &&
+            ownerReg->processor != nullptr)
+          ownerIsStub = isPlaybackOnlyStubRank(
+              processorOwnershipRank(ownerReg->processor));
+      }
+
+      std::function<bool(const void *, size_t)> restoreCopy;
+      {
+        const juce::ScopedLock lock(persistenceLock);
+        if (!ownerIsStub)
+          restoreCopy = restoreProjectStateCallback;
+        if (!restoreCopy && !mainComponent) {
+          pendingRestoredProjectData = data;
+          ++pendingRestoredProjectSerial;
+        }
+      }
+
+      if (restoreCopy) {
+        restoreCopy(data.getData(), data.getSize());
+      } else if (!ownerIsStub && mainComponent) {
         juce::String jsonString(
             juce::CharPointer_UTF8(static_cast<const char *>(data.getData())),
             data.getSize());
         mainComponent->restoreProjectJson(jsonString);
-      } else {
-        pendingRestoredProjectData = data;
       }
     };
 
@@ -3312,16 +3421,41 @@ bool PitchNetDocumentController::doRestoreObjectsFromStream(
 
   restoreProjectStateToDocument(data.getData(), data.getSize());
 
-  if (restoreProjectStateCallback)
-    restoreProjectStateCallback(data.getData(), data.getSize());
-  else if (mainComponent) {
-    juce::String jsonString(
-        juce::CharPointer_UTF8(static_cast<const char *>(data.getData())),
-        data.getSize());
-    mainComponent->restoreProjectJson(jsonString);
+  {
+    std::shared_ptr<AraProcessorRegistration> ownerReg;
+    {
+      const juce::ScopedLock lock(registeredProcessorsLock);
+      ownerReg = owningRegistration;
+    }
+    bool ownerIsStub = false;
+    if (ownerReg) {
+      std::lock_guard<std::recursive_mutex> lk(ownerReg->lifecycleMutex);
+      if (ownerReg->alive.load(std::memory_order_acquire) &&
+          ownerReg->processor != nullptr)
+        ownerIsStub = isPlaybackOnlyStubRank(
+            processorOwnershipRank(ownerReg->processor));
+    }
+
+    std::function<bool(const void *, size_t)> restoreCopy;
+    {
+      const juce::ScopedLock lock(persistenceLock);
+      if (!ownerIsStub)
+        restoreCopy = restoreProjectStateCallback;
+      if (!restoreCopy && !mainComponent) {
+        pendingRestoredProjectData = data;
+        ++pendingRestoredProjectSerial;
+      }
+    }
+
+    if (restoreCopy) {
+      restoreCopy(data.getData(), data.getSize());
+    } else if (!ownerIsStub && mainComponent) {
+      juce::String jsonString(
+          juce::CharPointer_UTF8(static_cast<const char *>(data.getData())),
+          data.getSize());
+      mainComponent->restoreProjectJson(jsonString);
+    }
   }
-  else
-    pendingRestoredProjectData = data;
 
   return !input.failed();
 }
@@ -3330,8 +3464,13 @@ bool PitchNetDocumentController::doStoreObjectsToStream(
     juce::ARAOutputStream &output,
     const juce::ARAStoreObjectsFilter *filter) noexcept {
   juce::MemoryBlock archiveData;
-  if (serializeProjectStateCallback)
-    serializeProjectStateCallback(archiveData);
+  std::function<bool(juce::MemoryBlock &)> serializeCopy;
+  {
+    const juce::ScopedLock lock(persistenceLock);
+    serializeCopy = serializeProjectStateCallback;
+  }
+  if (serializeCopy)
+    serializeCopy(archiveData);
   else
     serializeDocumentProjectState(archiveData);
 

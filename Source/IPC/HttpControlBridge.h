@@ -89,6 +89,7 @@ private:
     std::string lastWrittenDescriptorJson;
     std::mutex statePtrMutex;
     std::shared_ptr<SharedState> sharedState = std::make_shared<SharedState>();
+    std::shared_ptr<std::atomic<bool>> bridgeAlive = std::make_shared<std::atomic<bool>>(true);
     bool deferInitialPublish = false;
     std::shared_ptr<RefresherTarget> refresherTarget;
 

@@ -40,15 +40,21 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
     {
         newPosition.timeInSeconds = *timeInSeconds;
         newPosition.hasTimeInSeconds = true;
-        newPosition.timeInSamples = static_cast<juce::int64>(*timeInSeconds * sampleRate);
-        newPosition.hasTimeInSamples = true;
+        if (sampleRate > 0.0)
+        {
+            newPosition.timeInSamples = static_cast<juce::int64>(*timeInSeconds * sampleRate);
+            newPosition.hasTimeInSamples = true;
+        }
     }
     else if (auto timeInSamples = info.getTimeInSamples())
     {
         newPosition.timeInSamples = *timeInSamples;
         newPosition.hasTimeInSamples = true;
-        newPosition.timeInSeconds = static_cast<double>(*timeInSamples) / sampleRate;
-        newPosition.hasTimeInSeconds = true;
+        if (sampleRate > 0.0)
+        {
+            newPosition.timeInSeconds = static_cast<double>(*timeInSamples) / sampleRate;
+            newPosition.hasTimeInSeconds = true;
+        }
     }
 
     if (auto ppq = info.getPpqPosition())

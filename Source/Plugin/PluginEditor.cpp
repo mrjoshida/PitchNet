@@ -349,13 +349,17 @@ PitchNetAudioProcessorEditor::~PitchNetAudioProcessorEditor() {
         if (ownsProcessorMainView)
           pitchDocController->releaseEditorProcessor(&audioProcessor);
         if (pitchDocController->getMainComponent() == mainView.get()) {
-          auto *surviving = pitchDocController->getEditorProcessor();
-          IMainView *restoredView =
-              (surviving != nullptr &&
-               surviving->getMainComponent() != mainView.get())
-                  ? surviving->getMainComponent()
-                  : nullptr;
-          pitchDocController->setMainComponent(restoredView);
+          auto surviving = pitchDocController->getEditorRegistration();
+          IMainView *restoredView = nullptr;
+          if (surviving != nullptr) {
+            std::lock_guard<std::recursive_mutex> lock(
+                surviving->lifecycleMutex);
+            if (surviving->processor != nullptr &&
+                surviving->processor->getMainComponent() != mainView.get())
+              restoredView = surviving->processor->getMainComponent();
+          }
+          pitchDocController->setMainComponent(restoredView,
+                                               /*restorePending=*/false);
         }
       }
     }
@@ -1576,6 +1580,12 @@ void PitchNetAudioProcessorEditor::activateAraRegion(
 
   if (auto *araEditorView = getARAEditorView()) {
     if (auto *araDocController = araEditorView->getDocumentController()) {
+      auto *document =
+          static_cast<juce::ARADocument *>(araDocController->getDocument());
+      const auto ownedSequences = resolveInstanceRegionSequences(document);
+      if (std::find(ownedSequences.begin(), ownedSequences.end(),
+                    target->getRegionSequence()) != ownedSequences.end())
+        userSelectedTrackKey.clear();
       if (auto *pitchDocController = juce::ARADocumentControllerSpecialisation::
               getSpecialisedDocumentController<PitchNetDocumentController>(
                   araDocController))
@@ -1705,6 +1715,9 @@ void PitchNetAudioProcessorEditor::onNewSelection(
   }
 
   if (target != nullptr) {
+    if (std::find(instanceSequences.begin(), instanceSequences.end(),
+                  target->getRegionSequence()) != instanceSequences.end())
+      userSelectedTrackKey.clear();
     if (auto *araEditorView = getARAEditorView()) {
       if (auto *araDocController = araEditorView->getDocumentController()) {
         if (auto *pitchDocController =

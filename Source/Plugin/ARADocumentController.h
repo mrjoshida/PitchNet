@@ -36,11 +36,19 @@ class PitchNetAudioProcessor;
 class PitchNetDocumentController;
 class PitchNetEditorRenderer;
 
+struct AraControllerLifetime {
+  explicit AraControllerLifetime(PitchNetDocumentController *c)
+      : controller(c) {}
+  std::mutex mutex;
+  PitchNetDocumentController *controller = nullptr;
+  std::atomic<bool> alive{true};
+};
+
 struct AraProcessorRegistration {
   std::recursive_mutex lifecycleMutex;
   PitchNetAudioProcessor *processor = nullptr;
   std::atomic<bool> alive{true};
-  PitchNetDocumentController *boundController = nullptr;
+  std::shared_ptr<AraControllerLifetime> boundController;
 };
 
 /** Live ownership key for an audio modification.
@@ -442,8 +450,11 @@ public:
                                    PitchNetAudioProcessor *targetProcessor = nullptr);
   void setCurrentPlaybackRegion(juce::ARAPlaybackRegion *region);
 
-  void setMainComponent(IMainView *mc);
+  void setMainComponent(IMainView *mc, bool restorePending = true);
   IMainView *getMainComponent() const { return mainComponent; }
+  const std::shared_ptr<AraControllerLifetime> &getControllerLifetime() const noexcept {
+    return controllerLifetime;
+  }
   void setPersistenceCallbacks(
       std::function<bool(juce::MemoryBlock &)> serializeProjectState,
       std::function<bool(const void *, size_t)> restoreProjectState);
@@ -462,12 +473,13 @@ public:
   void setEditorProcessor(PitchNetAudioProcessor *processor);
   void releaseEditorProcessor(PitchNetAudioProcessor *processor);
   void releaseEditorProcessor(const std::shared_ptr<AraProcessorRegistration> &reg);
-  PitchNetAudioProcessor *getEditorProcessor() const;
+  std::shared_ptr<AraProcessorRegistration> getEditorRegistration() const;
   void ensureHeadlessPlaybackBinding();
   void markDescriptorsDirty() noexcept {
     descriptorRefreshRequested.store(true, std::memory_order_release);
   }
   void drainPendingDescriptorRefreshes();
+  void flushPendingAraRegionProjects();
   void prepareDocumentPlayback(double sampleRate, int maxBlockSize);
   void setDocumentProjectSnapshot(const Project &project,
                                   bool notifyHost = true);
@@ -532,7 +544,6 @@ private:
   bool serializeDocumentProjectState(juce::MemoryBlock &destData) const;
   void restoreAraRegionProjectOrPend(const juce::String &regionKey,
                                      const void *data, size_t sizeInBytes);
-  void flushPendingAraRegionProjects();
   void snapshotRegionState(juce::ARAPlaybackRegion &region);
   std::shared_ptr<AraProcessorRegistration> getRegionCanvasRegistration() const;
   std::shared_ptr<AraProcessorRegistration> findRegistrationForModificationKey(const juce::String &liveKey) const;
@@ -548,8 +559,11 @@ private:
   std::vector<std::shared_ptr<AraProcessorRegistration>> registeredProcessors;
   std::shared_ptr<AraProcessorRegistration> owningRegistration;
   std::shared_ptr<AraProcessorRegistration> editorRegistration;
+  std::shared_ptr<AraControllerLifetime> controllerLifetime =
+      std::make_shared<AraControllerLifetime>(this);
   std::atomic<bool> descriptorRefreshRequested{false};
   mutable juce::CriticalSection persistenceLock;
+  std::uint64_t pendingRestoredProjectSerial = 0;
 
   bool hostEditing = false;
   bool hostMusicalTimelineDirty = false;

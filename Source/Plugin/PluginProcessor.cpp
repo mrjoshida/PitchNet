@@ -964,11 +964,47 @@ void PitchNetAudioProcessor::stopCapture() {
 
 void PitchNetAudioProcessor::refreshAtomicHasCachedProject() noexcept {
   bool hasAny = (araAnalysisProjectSnapshot != nullptr);
+  bool hasHydrated = false;
+  if (araAnalysisProjectSnapshot != nullptr) {
+    const auto &audio = araAnalysisProjectSnapshot->getAudioData();
+    hasHydrated =
+        (araAnalysisProjectSnapshot->isPolyphonic() ||
+         araAnalysisProjectSnapshot->getPendingPolyphonicRestore() != nullptr)
+            ? (araAnalysisProjectSnapshot->getPolyphonicTake() != nullptr &&
+               audio.waveform.getNumSamples() > 0 &&
+               audio.originalWaveform.getNumSamples() > 0)
+            : (audio.getNumFrames() > 0 &&
+               audio.waveform.getNumSamples() > 0 &&
+               audio.originalWaveform.getNumSamples() > 0);
+  }
 #if JucePlugin_Enable_ARA
   if (!hasAny)
     hasAny = hasAnyAraRegionProject();
+  if (!hasHydrated) {
+    for (const auto &entry : araRegions) {
+      if (entry.second.project == nullptr)
+        continue;
+      if (araRegionProjectNeedsSourceHydration(entry.first))
+        continue;
+      const auto &audio = entry.second.project->getAudioData();
+      const bool entryHydrated =
+          (entry.second.project->isPolyphonic() ||
+           entry.second.project->getPendingPolyphonicRestore() != nullptr)
+              ? (entry.second.project->getPolyphonicTake() != nullptr &&
+                 audio.waveform.getNumSamples() > 0 &&
+                 audio.originalWaveform.getNumSamples() > 0)
+              : (audio.getNumFrames() > 0 &&
+                 audio.waveform.getNumSamples() > 0 &&
+                 audio.originalWaveform.getNumSamples() > 0);
+      if (entryHydrated) {
+        hasHydrated = true;
+        break;
+      }
+    }
+  }
 #endif
   atomicHasCachedProject.store(hasAny, std::memory_order_relaxed);
+  atomicHasHydratedProject.store(hasHydrated, std::memory_order_relaxed);
 }
 
 void PitchNetAudioProcessor::updateHeadlessAudioSnapshot(
@@ -3215,6 +3251,7 @@ void PitchNetAudioProcessor::installAraRegionProject(
   }
   auto &state = araRegions[key];
   ++state.revision;
+  state.lastEditEpoch = 0;
   // Old undo actions hold pointers to the previous notes and must not survive
   // replacement of that project. The host owns undo of region split/glue.
   state.ensureUndoManager()->clear();
@@ -3890,6 +3927,7 @@ void PitchNetAudioProcessor::startAraRegionAnalysis(
         // edits persist across switches.
         auto &regionState = araRegions[regionKey];
         regionState.project = std::make_unique<Project>(*project);
+        regionState.lastEditEpoch = 0;
         refreshAtomicHasCachedProject();
         auto *regionUndoManager = regionState.ensureUndoManager();
         regionUndoManager->clear();
@@ -4484,6 +4522,7 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
 
     auto &archivedState = araRegions[regionKey];
     archivedState.project = std::move(project);
+    archivedState.lastEditEpoch = 0;
     refreshAtomicHasCachedProject();
     archivedState.ensureUndoManager()->clear();
     for (auto& entry : trackUndoManagers) entry.second->removeContext(regionKey);
@@ -4598,23 +4637,34 @@ void PitchNetAudioProcessor::refreshIpcDescriptorAsync() {
 
 void PitchNetAudioProcessor::detachAraDocumentController(
     PitchNetDocumentController *dc) noexcept {
+  std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
   if (araDocumentController == dc)
     araDocumentController = nullptr;
 }
 
 void PitchNetAudioProcessor::setAraDocumentController(
     PitchNetDocumentController *dc) {
-  if (araDocumentController != nullptr && araDocumentController != dc) {
-    araDocumentController->unregisterProcessor(araRegistration);
-    araDocumentController->releaseEditorProcessor(araRegistration);
-    araDocumentController->releaseOwningProcessor(araRegistration);
-  }
-
+  std::shared_ptr<AraControllerLifetime> oldCtrl;
+  const auto newCtrl = dc != nullptr ? dc->getControllerLifetime() : nullptr;
   {
     std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
-    araRegistration->boundController = dc;
+    if (araDocumentController != dc) {
+      oldCtrl = araRegistration->boundController;
+      araRegistration->boundController = newCtrl;
+      araDocumentController = dc;
+    }
   }
-  araDocumentController = dc;
+
+  if (oldCtrl && oldCtrl != newCtrl) {
+    std::lock_guard<std::mutex> ctrlLock(oldCtrl->mutex);
+    if (oldCtrl->alive.load(std::memory_order_acquire) &&
+        oldCtrl->controller != nullptr) {
+      oldCtrl->controller->unregisterProcessor(araRegistration);
+      oldCtrl->controller->releaseEditorProcessor(araRegistration);
+      oldCtrl->controller->releaseOwningProcessor(araRegistration);
+    }
+  }
+
   refreshOriginalPlayback();
   if (dc) {
     dc->registerProcessor(araRegistration);
@@ -4656,20 +4706,23 @@ PitchNetAudioProcessor::~PitchNetAudioProcessor() {
   // Detach from the shared ARA document controller BEFORE tearing down ipcBridge
   // or worker members so concurrent controller lookups/callbacks cannot race
   // against a half-destroyed processor.
-  PitchNetDocumentController *dcToDetach = nullptr;
+  std::shared_ptr<AraControllerLifetime> oldCtrl;
   {
     std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
     araRegistration->alive.store(false, std::memory_order_release);
     araRegistration->processor = nullptr;
-    dcToDetach = araRegistration->boundController;
-    araRegistration->boundController = nullptr;
+    oldCtrl = std::move(araRegistration->boundController);
+    araDocumentController = nullptr;
   }
-  if (dcToDetach != nullptr) {
-    dcToDetach->unregisterProcessor(araRegistration);
-    dcToDetach->releaseEditorProcessor(araRegistration);
-    dcToDetach->releaseOwningProcessor(araRegistration);
+  if (oldCtrl) {
+    std::lock_guard<std::mutex> ctrlLock(oldCtrl->mutex);
+    if (oldCtrl->alive.load(std::memory_order_acquire) &&
+        oldCtrl->controller != nullptr) {
+      oldCtrl->controller->unregisterProcessor(araRegistration);
+      oldCtrl->controller->releaseEditorProcessor(araRegistration);
+      oldCtrl->controller->releaseOwningProcessor(araRegistration);
+    }
   }
-  araDocumentController = nullptr;
 
   ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();

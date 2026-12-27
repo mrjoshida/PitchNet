@@ -176,7 +176,7 @@ bool writeTextFilePosixNoFollow(const juce::File& dir,
                                 const std::string& contents)
 {
     const auto dirPath = dir.getFullPathName().toStdString();
-    const int dirFd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int dirFd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirFd < 0)
         return false;
 
@@ -198,7 +198,7 @@ bool writeTextFilePosixNoFollow(const juce::File& dir,
         return false;
     }
 
-    const int fd = ::openat(dirFd, tmpName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    const int fd = ::openat(dirFd, tmpName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
     {
         ::close(dirFd);
@@ -261,6 +261,7 @@ HttpControlBridge::HttpControlBridge(IpcBridgeHost& hostIn,
 
 HttpControlBridge::~HttpControlBridge()
 {
+    bridgeAlive->store(false);
     stop();
     refresherTarget->alive.store(false);
     {
@@ -307,9 +308,9 @@ bool HttpControlBridge::start()
             writeJsonResponse(res, 403, makeErrorJson("Duplicate Host headers are forbidden."));
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (hostCount == 0 && req.version == "HTTP/1.1")
+        if (hostCount == 0)
         {
-            writeJsonResponse(res, 400, makeErrorJson("Host header is required for HTTP/1.1 requests."));
+            writeJsonResponse(res, 400, makeErrorJson("Host header is required."));
             return httplib::Server::HandlerResponse::Handled;
         }
         if (hostCount == 1 && !isAllowedHostHeader(req.get_header_value("Host"), port))
@@ -631,25 +632,65 @@ bool HttpControlBridge::writeDescriptorAtomic(const InstanceMetadata& meta)
 void HttpControlBridge::removeDescriptorFile()
 {
     std::lock_guard<std::mutex> fileLock(descriptorFileMutex);
+#if !JUCE_WINDOWS
+    const auto parent = instancesDir.getParentDirectory();
+    if (parent.getFileName() == "pitchnet")
+    {
+        struct stat parentSt {};
+        const auto parentPath = parent.getFullPathName().toStdString();
+        if (::lstat(parentPath.c_str(), &parentSt) != 0 ||
+            S_ISLNK(parentSt.st_mode) || !S_ISDIR(parentSt.st_mode) ||
+            parentSt.st_uid != ::geteuid() || (parentSt.st_mode & 0022) != 0)
+        {
+            lastWrittenDescriptorJson.clear();
+            return;
+        }
+    }
+
+    const auto dirPath = instancesDir.getFullPathName().toStdString();
+    const int dirFd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirFd >= 0)
+    {
+        struct stat dirSt {};
+        if (::fstat(dirFd, &dirSt) == 0 &&
+            S_ISDIR(dirSt.st_mode) &&
+            dirSt.st_uid == ::geteuid() &&
+            (dirSt.st_mode & 0022) == 0)
+        {
+            const auto fileName = descriptorFile.getFileName().toStdString();
+            struct stat fileSt {};
+            if (::fstatat(dirFd, fileName.c_str(), &fileSt, AT_SYMLINK_NOFOLLOW) == 0 &&
+                !S_ISLNK(fileSt.st_mode) &&
+                S_ISREG(fileSt.st_mode) &&
+                fileSt.st_uid == ::geteuid())
+            {
+                ::unlinkat(dirFd, fileName.c_str(), 0);
+            }
+        }
+        ::close(dirFd);
+    }
+#else
     descriptorFile.deleteFile();
+#endif
     lastWrittenDescriptorJson.clear();
 }
 
-EditContext HttpControlBridge::makeEditContext(const std::shared_ptr<SharedState>& state)
+EditContext HttpControlBridge::makeEditContext(const std::shared_ptr<SharedState>&)
 {
     EditContext ctx;
     ctx.timelineOffsetSeconds = host.getTimelineOffsetSeconds();
     ctx.isInteractiveDragActive = host.isInteractiveDragActive();
-    ctx.hostAlive = std::shared_ptr<std::atomic<bool>>(state, &state->alive);
+    const auto aliveFlag = bridgeAlive;
+    ctx.hostAlive = aliveFlag;
     const auto regionKey = host.getActiveRegionKey();
     ctx.regionKey = regionKey;
-    ctx.resolveProject = [this, state, regionKey]() -> Project* {
-        if (!state->alive.load())
+    ctx.resolveProject = [this, aliveFlag, regionKey]() -> Project* {
+        if (!aliveFlag->load())
             return nullptr;
         return host.getProjectForRegionKey(regionKey);
     };
-    ctx.onChanged = [this, state](Project& project, bool noteListChanged, bool needsResynth) {
-        if (!state->alive.load())
+    ctx.onChanged = [this, aliveFlag](Project& project, bool noteListChanged, bool needsResynth) {
+        if (!aliveFlag->load())
             return;
         host.onProjectEdited(project, noteListChanged, needsResynth);
     };
@@ -690,37 +731,45 @@ EngineResult HttpControlBridge::dispatchToMessageThread(
 
     auto call = std::make_shared<PendingCall>();
 
-    const bool dispatched = juce::MessageManager::callAsync([state, call, fn = std::move(task)]() mutable {
-        std::unique_lock<std::mutex> execLock(state->messageExecMutex);
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (state->stopping || call->abandoned)
-                return;
-        }
+    bool dispatched = false;
+    try
+    {
+        dispatched = juce::MessageManager::callAsync([state, call, fn = std::move(task)]() mutable {
+            std::unique_lock<std::mutex> execLock(state->messageExecMutex);
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (state->stopping || call->abandoned)
+                    return;
+            }
 
-        EngineResult res;
-        try
-        {
-            res = fn(state);
-        }
-        catch (const std::exception& e)
-        {
-            res = {500, makeErrorJson(juce::String("Unhandled exception: ") + e.what())};
-        }
-        catch (...)
-        {
-            res = {500, makeErrorJson("Unhandled unknown exception.")};
-        }
+            EngineResult res;
+            try
+            {
+                res = fn(state);
+            }
+            catch (const std::exception& e)
+            {
+                res = {500, makeErrorJson(juce::String("Unhandled exception: ") + e.what())};
+            }
+            catch (...)
+            {
+                res = {500, makeErrorJson("Unhandled unknown exception.")};
+            }
 
-        {
-            std::lock_guard<std::mutex> lock(state->mutex);
-            if (call->abandoned)
-                return;
-            call->result = std::move(res);
-            call->completed = true;
-        }
-        state->cv.notify_all();
-    });
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                if (call->abandoned)
+                    return;
+                call->result = std::move(res);
+                call->completed = true;
+            }
+            state->cv.notify_all();
+        });
+    }
+    catch (...)
+    {
+        dispatched = false;
+    }
 
     if (!dispatched)
         return {503, makeErrorJson("Failed to dispatch request to JUCE message thread.")};

@@ -1,3 +1,10 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#endif
+
 #include "../Source/Audio/BreathSibilanceDetector.h"
 #include "../Source/IPC/HttpControlBridge.h"
 #include "../Source/IPC/httplib.h"
@@ -601,6 +608,10 @@ void runAutomatedSuite()
                 CHECK(r6 != nullptr && r6->status == 400);
                 auto r7 = cli.Post("/notes/edit", "{\"ops\":[{\"type\":\"split_at\",\"ids\":[" + std::to_string(ids[0]) + "],\"value\":1e15}]}", "application/json");
                 CHECK(r7 != nullptr && r7->status == 400);
+                auto r8 = cli.Post("/notes/edit", "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(ids[0]) + "],\"value\":1e39}]}", "application/json");
+                CHECK(r8 != nullptr && r8->status == 400);
+                auto r9 = cli.Post("/notes/edit", "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(ids[0]) + "],\"value\":-121}]}", "application/json");
+                CHECK(r9 != nullptr && r9->status == 400);
             }
 
             // 13. Non-zero timelineOffsetSeconds reflected in GET /notes and split_at
@@ -828,6 +839,25 @@ void runAutomatedSuite()
                     "Connection: close\r\n\r\n"
                     "{\"ops\":[]}";
                 CHECK(sendRawTcp(signedLen).find("400") != std::string::npos);
+
+                const std::string missingLen =
+                    "POST /notes/edit HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Connection: close\r\n\r\n";
+                CHECK(sendRawTcp(missingLen).find("411") != std::string::npos);
+
+                const std::string oversizedLen =
+                    "POST /notes/edit HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: 4194305\r\n"
+                    "Connection: close\r\n\r\n";
+                CHECK(sendRawTcp(oversizedLen).find("413") != std::string::npos);
+
+                const std::string http10NoHost =
+                    "GET /state HTTP/1.0\r\n\r\n";
+                CHECK(sendRawTcp(http10NoHost).find("400") != std::string::npos);
 #endif
             }
 
@@ -869,6 +899,44 @@ void runAutomatedSuite()
         spammer.join();
         juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
         CHECK(!descriptorFile.existsAsFile());
+    }
+
+    // 16a. Undo action pushed before bridge stop()/start() remains live until bridge destruction.
+    {
+        host.project = std::make_unique<Project>();
+        populateTestProject(*host.project, {67.0f});
+        host.undoManager.clear();
+        const int notifsBeforeUndo = host.editNotifications;
+        const auto noteId = host.project->getNotes().front().getId();
+        CHECK(bridge->start());
+        const int livePort = bridge->getPort();
+        std::atomic<bool> editDone{false};
+        std::atomic<bool> editOk{false};
+        std::thread editThread([&]() {
+            httplib::Client cli("127.0.0.1", livePort);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(5, 0);
+            auto r = cli.Post(
+                "/notes/edit",
+                "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(noteId) + "],\"value\":2.0}]}",
+                "application/json");
+            editOk.store(r != nullptr && r->status == 200);
+            editDone.store(true);
+        });
+        runDispatchLoopUntilPredicate([&]() { return editDone.load(); }, 10000);
+        editThread.join();
+        CHECK(editOk.load());
+        CHECK(std::abs(host.project->findNoteById(noteId)->getMidiNote() - 69.0f) < 0.001f);
+
+        bridge->stop();
+        CHECK(bridge->start());
+        CHECK(host.undoManager.canUndo());
+        const int beforeUndoCalls = host.editNotifications;
+        host.undoManager.undo();
+        CHECK(std::abs(host.project->findNoteById(noteId)->getMidiNote() - 67.0f) < 0.001f);
+        CHECK(host.editNotifications > beforeUndoCalls);
+        CHECK(host.editNotifications > notifsBeforeUndo);
+        bridge->stop();
     }
 
     // 16b. Descriptor suppression toggle (ARA playback stub true -> false -> true)
@@ -1011,7 +1079,7 @@ void runAutomatedSuite()
     }
 
 #if !JUCE_WINDOWS
-    // 17. M2: Group/world-writable descriptor directory must be rejected
+    // 17. M2: Group/world-writable descriptor directory and POSIX symlinks must be rejected
     {
         const auto unsafeDir = tempDir.getChildFile("world_writable");
         unsafeDir.createDirectory();
@@ -1020,6 +1088,32 @@ void runAutomatedSuite()
         CHECK(unsafeBridge.start());
         CHECK(!unsafeBridge.getDescriptorFile().existsAsFile());
         unsafeBridge.stop();
+
+        const auto realDir = tempDir.getChildFile("real_safe");
+        realDir.createDirectory();
+        CHECK(::chmod(realDir.getFullPathName().toRawUTF8(), 0700) == 0);
+        const auto sentinel = realDir.getChildFile("sentinel.json");
+        CHECK(sentinel.replaceWithText("{\"keep\":\"me\"}", false, false, "\n"));
+
+        const auto symlinkDir = tempDir.getChildFile("symlink_dir");
+        CHECK(::symlink(realDir.getFullPathName().toRawUTF8(), symlinkDir.getFullPathName().toRawUTF8()) == 0);
+        pitchnet::ipc::HttpControlBridge symlinkDirBridge(host, symlinkDir);
+        CHECK(symlinkDirBridge.start());
+        CHECK(realDir.findChildFiles(juce::File::findFiles, false, "*.json").size() == 1);
+        symlinkDirBridge.stop();
+        CHECK(sentinel.existsAsFile());
+
+        const auto symDescDir = tempDir.getChildFile("sym_desc_dir");
+        symDescDir.createDirectory();
+        CHECK(::chmod(symDescDir.getFullPathName().toRawUTF8(), 0700) == 0);
+        pitchnet::ipc::HttpControlBridge symDescBridge(host, symDescDir);
+        CHECK(::symlink(sentinel.getFullPathName().toRawUTF8(),
+                        symDescBridge.getDescriptorFile().getFullPathName().toRawUTF8()) == 0);
+        CHECK(symDescBridge.start());
+        CHECK(sentinel.loadFileAsString() == "{\"keep\":\"me\"}");
+        symDescBridge.stop();
+        CHECK(sentinel.existsAsFile());
+        CHECK(sentinel.loadFileAsString() == "{\"keep\":\"me\"}");
     }
 #endif
 

@@ -156,6 +156,11 @@ if(ARA_AVAILABLE)
 endif()
 target_link_libraries(ProcessorIpcTests PRIVATE PitchNetPlugin pitchnet_ipc pitchnet_ui pitchnet_core)
 target_compile_features(ProcessorIpcTests PRIVATE cxx_std_17)
+if(PITCHNET_DEV_BUILD)
+    set(_pitchnet_test_plugin_code 0x50544431)
+else()
+    set(_pitchnet_test_plugin_code 0x50544531)
+endif()
 target_compile_definitions(ProcessorIpcTests PRIVATE
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_APPLICATION_NAME_STRING="${PITCHNET_PRODUCT_NAME}"
@@ -163,7 +168,7 @@ target_compile_definitions(ProcessorIpcTests PRIVATE
     JucePlugin_Name="${PITCHNET_PRODUCT_NAME}"
     JucePlugin_Manufacturer="Session Loops"
     JucePlugin_ManufacturerCode=0x534c5053
-    JucePlugin_PluginCode=0x50544531
+    JucePlugin_PluginCode=${_pitchnet_test_plugin_code}
     JucePlugin_VersionString="${PROJECT_VERSION}"
     JucePlugin_Desc="${PITCHNET_PRODUCT_NAME}"
     JucePlugin_IsSynth=0
