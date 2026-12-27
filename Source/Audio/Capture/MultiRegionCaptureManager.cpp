@@ -348,6 +348,7 @@ bool MultiRegionCaptureManager::shouldFinalize() const noexcept
 
 void MultiRegionCaptureManager::setMaxCaptureSeconds(int seconds)
 {
+    std::lock_guard<std::mutex> ctrlLock(controlMutex);
     const int clamped = std::max(1, std::min(seconds, 3600));
     maxCaptureSecondsConfig.store(clamped, std::memory_order_release);
     const double sr = captureSampleRateAtomic.load(std::memory_order_acquire);
@@ -534,9 +535,14 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
     {
         std::lock_guard<std::mutex> pubLock(publishMutex);
         runtimeControl->preparing.store(false, std::memory_order_seq_cst);
-        if (!shouldPublish)
+        const auto liveEpoch = snapshotEpoch.load(std::memory_order_acquire);
+        if (liveEpoch != preparedEpoch)
         {
-            publishedSnapshotEpoch = std::max(publishedSnapshotEpoch, preparedEpoch);
+            shouldPublish = true;
+        }
+        else if (!shouldPublish && publishedSnapshotEpoch <= preparedEpoch)
+        {
+            publishedSnapshotEpoch = preparedEpoch;
             if (currentSnapshot)
                 retiredSnapshots.push_back(std::move(currentSnapshot));
             runtimeControl->activePlaybackPtr.store(nullptr, std::memory_order_seq_cst);

@@ -345,7 +345,7 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
   paramSyncUpdater.callback = [gate = lifetimeGate] {
     if (!gate || !gate->alive.load(std::memory_order_acquire))
       return;
-    std::lock_guard<std::mutex> execLock(gate->execMutex);
+    std::unique_lock<std::mutex> execLock(gate->execMutex);
     if (!gate->alive.load(std::memory_order_acquire) || gate->owner == nullptr)
       return;
     auto *self = gate->owner;
@@ -353,8 +353,7 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
     syncState->pending.store(false, std::memory_order_release);
     if (!syncState->needsResynth.exchange(false, std::memory_order_acq_rel))
       return;
-    bool changed = false;
-    IMainView *viewToResynth = nullptr;
+    juce::Component::SafePointer<juce::Component> safeView;
     {
       const juce::ScopedLock psl(self->processorStateLock);
       if (self->mainComponent == nullptr)
@@ -364,6 +363,7 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
         return;
       const float po = syncState->pitchOffset.load(std::memory_order_acquire);
       const float fs = syncState->formantShift.load(std::memory_order_acquire);
+      bool changed = false;
       if (std::abs(project->getGlobalPitchOffset() - po) > 0.001f) {
         project->setGlobalPitchOffset(po);
         changed = true;
@@ -373,10 +373,11 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
         changed = true;
       }
       if (changed)
-        viewToResynth = self->mainComponent;
+        safeView = self->mainComponent->getComponent();
     }
-    if (viewToResynth != nullptr)
-      viewToResynth->triggerResynthesis();
+    execLock.unlock();
+    if (auto *v = dynamic_cast<IMainView *>(safeView.getComponent()))
+      v->triggerResynthesis();
   };
   captureDrainTimer.callback = [gate = lifetimeGate] {
     if (!gate || !gate->alive.load(std::memory_order_acquire))
@@ -2192,32 +2193,41 @@ void PitchNetAudioProcessor::reanalyzeCapturedTimeline(const AnalysisModeState &
       return;
     }
   }
-  const Project *project =
-      mainComponent != nullptr ? mainComponent->getProject() : nullptr;
-  if (project == nullptr)
-    project = araAnalysisProjectSnapshot.get();
-  if (project == nullptr)
-    return;
-  const auto &audioData = project->getAudioData();
-  const int rate = audioData.sampleRate;
-  // The takes as recorded: a polyphonic take's own channels, else the
-  // original (the host's channels for a vocal timeline).
-  const auto take = project->getPolyphonicTake();
-  const auto &recorded = take != nullptr && take->source.getNumSamples() > 0
-                             ? take->source
-                             : audioData.originalWaveform.getNumSamples() > 0
-                                   ? audioData.originalWaveform
-                                   : audioData.waveform;
-  const double offset = std::max(0.0, audioData.timelineOffsetSeconds);
-  const int first = juce::jlimit(
-      0, recorded.getNumSamples(), static_cast<int>(std::llround(offset * rate)));
-  const int length = recorded.getNumSamples() - first;
-  if (rate <= 0 || length <= 0)
-    return;
-  juce::AudioBuffer<float> buffer(recorded.getNumChannels(), length);
-  for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
-    buffer.copyFrom(ch, 0, recorded, ch, first, length);
-  requestCapturedAudioAnalysis(buffer, static_cast<double>(rate), offset, 0, next);
+  juce::AudioBuffer<float> buffer;
+  int rate = 0;
+  double offset = 0.0;
+  bool readyToAnalyze = false;
+  {
+    const juce::ScopedLock psl(processorStateLock);
+    const Project *project =
+        mainComponent != nullptr ? mainComponent->getProject() : nullptr;
+    if (project == nullptr)
+      project = araAnalysisProjectSnapshot.get();
+    if (project == nullptr)
+      return;
+    const auto &audioData = project->getAudioData();
+    rate = audioData.sampleRate;
+    // The takes as recorded: a polyphonic take's own channels, else the
+    // original (the host's channels for a vocal timeline).
+    const auto take = project->getPolyphonicTake();
+    const auto &recorded = take != nullptr && take->source.getNumSamples() > 0
+                               ? take->source
+                               : audioData.originalWaveform.getNumSamples() > 0
+                                     ? audioData.originalWaveform
+                                     : audioData.waveform;
+    offset = std::max(0.0, audioData.timelineOffsetSeconds);
+    const int first = juce::jlimit(
+        0, recorded.getNumSamples(), static_cast<int>(std::llround(offset * rate)));
+    const int length = recorded.getNumSamples() - first;
+    if (rate <= 0 || length <= 0)
+      return;
+    buffer.setSize(recorded.getNumChannels(), length);
+    for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
+      buffer.copyFrom(ch, 0, recorded, ch, first, length);
+    readyToAnalyze = true;
+  }
+  if (readyToAnalyze)
+    requestCapturedAudioAnalysis(buffer, static_cast<double>(rate), offset, 0, next);
 }
 
 std::unique_ptr<Project> PitchNetAudioProcessor::placePolyphonicCapture(
@@ -2525,27 +2535,33 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
     return;
   }
 
-  const std::uint64_t jobId =
-      captureAnalysisJobId.fetch_add(1, std::memory_order_acq_rel) + 1;
-
-  // Analysis is asynchronous. Preserve the completed regions now rather than
-  // trying to recover them from mutable UI/controller state in the callback.
+  std::uint64_t jobId = 0;
+  std::shared_ptr<Project> previousCapturedProject;
+  EditorController *analysisCtrl = nullptr;
   const bool shouldReplace =
       replaceWholeProject || (!dirtyRegionItem.has_value() && mode.has_value());
-  std::shared_ptr<Project> previousCapturedProject;
-  if (!shouldReplace) {
-    if (mainComponent) {
-      if (auto *current = mainComponent->getProject();
-          current && current->getAudioData().waveform.getNumSamples() > 0)
-        previousCapturedProject = std::make_shared<Project>(*current);
-    }
-    if (!previousCapturedProject && araAnalysisProjectSnapshot &&
-        araAnalysisProjectSnapshot->getAudioData().waveform.getNumSamples() > 0)
-      previousCapturedProject = std::make_shared<Project>(*araAnalysisProjectSnapshot);
-  }
+  {
+    const juce::ScopedLock psl(processorStateLock);
+    jobId = captureAnalysisJobId.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-  if (!araAnalysisController)
-    araAnalysisController = makeAnalysisController();
+    // Analysis is asynchronous. Preserve the completed regions now rather than
+    // trying to recover them from mutable UI/controller state in the callback.
+    if (!shouldReplace) {
+      if (mainComponent) {
+        if (auto *current = mainComponent->getProject();
+            current && current->getAudioData().waveform.getNumSamples() > 0)
+          previousCapturedProject = std::make_shared<Project>(*current);
+      }
+      if (!previousCapturedProject && araAnalysisProjectSnapshot &&
+          araAnalysisProjectSnapshot->getAudioData().waveform.getNumSamples() > 0)
+        previousCapturedProject = std::make_shared<Project>(*araAnalysisProjectSnapshot);
+    }
+
+    if (!araAnalysisController)
+      araAnalysisController = makeAnalysisController();
+    analysisCtrl = araAnalysisController.get();
+  }
+  juce::ignoreUnused(analysisCtrl);
 
   // Keep existing snapshot, readiness, timeline offset, and undo history intact
   // until the new analysis commits so cancellations or superseded jobs never
@@ -3027,91 +3043,108 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
     const Project &projectToRender, PitchNetAudioModification* target,
     bool forceActiveAraRegion) {
   bool renderActiveAraRegion = false;
-#if JucePlugin_Enable_ARA
-  renderActiveAraRegion =
-      target != nullptr ||
-      ((canvasShowsActiveAraRegion || forceActiveAraRegion) && activeRegionKey.isNotEmpty());
-#else
-  juce::ignoreUnused(forceActiveAraRegion);
-#endif
-
-  if (renderActiveAraRegion) {
-    if (!regionCanvasController)
-      regionCanvasController = makeAnalysisController();
-  } else if (!araAnalysisController) {
-    araAnalysisController = makeAnalysisController();
-  }
-
-  auto *controller = renderActiveAraRegion ? regionCanvasController.get()
-                                           : araAnalysisController.get();
-  juce::String targetKey;
-#if JucePlugin_Enable_ARA
-  if (target != nullptr) {
-    targetKey = pitchnetModificationKey(*target);
-    auto& state = modificationRenders[targetKey];
-    if (!state.controller) state.controller = makeAnalysisController();
-    controller = state.controller.get();
-  }
-#endif
-  if (controller == nullptr)
-    return;
-
-  // A take still being restored has nothing to render with yet: it renders
-  // once its masks land (finishPolyphonicAraRestore, or for a captured
-  // timeline finishCapturePolyphonicRestore under the empty key).
-  if (const auto take = projectToRender.getPolyphonicTake();
-      take != nullptr && take->restoring)
-    polyphonicRenderAfterRestore.insert(target != nullptr ? targetKey
-                                                          : activeRegionKey);
-
-  auto *backendProject = controller->getProject();
-  if (!backendProject)
-  {
-    controller->setProject(std::make_unique<Project>(projectToRender));
-    backendProject = controller->getProject();
-  }
-  else if (backendProject != &projectToRender)
-  {
-    *backendProject = projectToRender;
-  }
-
-  juce::Component::SafePointer<juce::Component> safeMain(
-      mainComponent ? mainComponent->getComponent() : nullptr);
-
-  const auto renderRegionKey = target != nullptr ? targetKey : activeRegionKey;
+  EditorController *controller = nullptr;
+  Project *backendProject = nullptr;
+  juce::Component::SafePointer<juce::Component> safeMain;
+  juce::String renderRegionKey;
   std::uint64_t renderRegionRevision = 0;
-  if (renderActiveAraRegion) {
-    if (const auto it = araRegions.find(renderRegionKey);
-        it != araRegions.end())
-      renderRegionRevision = it->second.revision;
-  }
-  auto *renderModification = target != nullptr ? target : activeModification;
-  const bool targetIsActiveMod =
-      (target == nullptr || target == activeModification);
-  const auto renderStartSampleInModification =
-      targetIsActiveMod ? activeStartSampleInModification : 0;
-  const double renderRegionStartSeconds =
-      targetIsActiveMod ? activeRegionStartSeconds : 0.0;
-  const double renderRegionEndSeconds = targetIsActiveMod
-      ? activeRegionEndSeconds
-      : projectToRender.getAudioData().waveform.getNumSamples() /
-            double(std::max(1, projectToRender.getAudioData().sampleRate));
+  PitchNetAudioModification *renderModification = nullptr;
+  juce::int64 renderStartSampleInModification = 0;
+  double renderRegionStartSeconds = 0.0;
+  double renderRegionEndSeconds = 0.0;
   std::vector<juce::Range<int>> renderChangedSampleRanges;
+  std::atomic<bool> *pendingRerunPtr = nullptr;
+  std::uint64_t renderRestoreGen = 0;
+
+  {
+    const juce::ScopedLock psl(processorStateLock);
 #if JucePlugin_Enable_ARA
-  if (renderActiveAraRegion) {
-    const auto &audioData = projectToRender.getAudioData();
-    const double renderRate =
-        audioData.sampleRate > 0 ? static_cast<double>(audioData.sampleRate)
-                                 : getHostSampleRate();
-    renderChangedSampleRanges =
-        collectDirtyModificationSampleRanges(projectToRender, renderRate);
-  }
+    renderActiveAraRegion =
+        target != nullptr ||
+        ((canvasShowsActiveAraRegion || forceActiveAraRegion) && activeRegionKey.isNotEmpty());
+#else
+    juce::ignoreUnused(forceActiveAraRegion);
 #endif
-  auto &pendingRerun =
-      target != nullptr ? modificationRenders[targetKey].pending
-      : renderActiveAraRegion ? regionCanvasRenderPendingRerun : araRenderPendingRerun;
-  const auto renderRestoreGen =
-      stateRestoreGeneration.load(std::memory_order_acquire);
+
+    if (renderActiveAraRegion) {
+      if (!regionCanvasController)
+        regionCanvasController = makeAnalysisController();
+    } else if (!araAnalysisController) {
+      araAnalysisController = makeAnalysisController();
+    }
+
+    controller = renderActiveAraRegion ? regionCanvasController.get()
+                                       : araAnalysisController.get();
+    juce::String targetKey;
+#if JucePlugin_Enable_ARA
+    if (target != nullptr) {
+      targetKey = pitchnetModificationKey(*target);
+      auto &state = modificationRenders.try_emplace(targetKey).first->second;
+      if (!state.controller) state.controller = makeAnalysisController();
+      controller = state.controller.get();
+      pendingRerunPtr = &state.pending;
+    }
+#endif
+    if (controller == nullptr)
+      return;
+
+    // A take still being restored has nothing to render with yet: it renders
+    // once its masks land (finishPolyphonicAraRestore, or for a captured
+    // timeline finishCapturePolyphonicRestore under the empty key).
+    if (const auto take = projectToRender.getPolyphonicTake();
+        take != nullptr && take->restoring)
+      polyphonicRenderAfterRestore.insert(target != nullptr ? targetKey
+                                                            : activeRegionKey);
+
+    backendProject = controller->getProject();
+    if (!backendProject)
+    {
+      controller->setProject(std::make_unique<Project>(projectToRender));
+      backendProject = controller->getProject();
+    }
+    else if (backendProject != &projectToRender)
+    {
+      *backendProject = projectToRender;
+    }
+
+    safeMain = juce::Component::SafePointer<juce::Component>(
+        mainComponent ? mainComponent->getComponent() : nullptr);
+
+    renderRegionKey = target != nullptr ? targetKey : activeRegionKey;
+    if (renderActiveAraRegion) {
+      if (const auto it = araRegions.find(renderRegionKey);
+          it != araRegions.end())
+        renderRegionRevision = it->second.revision;
+    }
+    renderModification = target != nullptr ? target : activeModification;
+    const bool targetIsActiveMod =
+        (target == nullptr || target == activeModification);
+    renderStartSampleInModification =
+        targetIsActiveMod ? activeStartSampleInModification : 0;
+    renderRegionStartSeconds =
+        targetIsActiveMod ? activeRegionStartSeconds : 0.0;
+    renderRegionEndSeconds = targetIsActiveMod
+        ? activeRegionEndSeconds
+        : projectToRender.getAudioData().waveform.getNumSamples() /
+              double(std::max(1, projectToRender.getAudioData().sampleRate));
+#if JucePlugin_Enable_ARA
+    if (renderActiveAraRegion) {
+      const auto &audioData = projectToRender.getAudioData();
+      const double renderRate =
+          audioData.sampleRate > 0 ? static_cast<double>(audioData.sampleRate)
+                                   : getHostSampleRate();
+      renderChangedSampleRanges =
+          collectDirtyModificationSampleRanges(projectToRender, renderRate);
+    }
+#endif
+    if (pendingRerunPtr == nullptr) {
+      pendingRerunPtr = renderActiveAraRegion ? &regionCanvasRenderPendingRerun
+                                              : &araRenderPendingRerun;
+    }
+    renderRestoreGen =
+        stateRestoreGeneration.load(std::memory_order_acquire);
+  }
+  auto &pendingRerun = *pendingRerunPtr;
 
   controller->resynthesizeIncrementalAsync(
       *backendProject,
@@ -3138,8 +3171,10 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
             if (auto it = self->modificationRenders.find(renderRegionKey);
                 it != self->modificationRenders.end())
               it->second.pending.store(false);
-          } else {
+          } else if (renderActiveAraRegion) {
             self->regionCanvasRenderPendingRerun.store(false);
+          } else {
+            self->araRenderPendingRerun.store(false);
           }
         };
         auto *renderedProject = controller != nullptr ? controller->getProject()
@@ -3378,6 +3413,7 @@ void PitchNetAudioProcessor::updateProjectStateFromEditor(
 #endif
   {
     const juce::ScopedLock psl(processorStateLock);
+    pendingEmptyProjectClearGen.store(0, std::memory_order_release);
     ++araCanvasEditSerial;
     std::unique_ptr<Project> araRegionScopedProject;
 #if JucePlugin_Enable_ARA

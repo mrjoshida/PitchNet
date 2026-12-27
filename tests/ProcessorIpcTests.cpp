@@ -1664,7 +1664,7 @@ int main()
                 });
                 waitOnMessageThread([&]() { return overSpanDone.load(); }, 5000);
                 overSpanThread.join();
-                CHECK(overSpanStatus == 400 || overSpanStatus == 409);
+                CHECK(overSpanStatus == 409);
 
                 juce::MemoryBlock pnmr1, pnmr2;
                 {

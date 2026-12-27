@@ -1181,6 +1181,35 @@ void round14PublishEpochAndClearDeserializeRace()
     mgr.publishPlaybackSnapshot(8000.0);
     CHECK(mgr.getRegionCount() == 1);
     CHECK(mgr.hasPlaybackSnapshot());
+
+    // Round 16: concurrent prepare() vs ingestRegionAudio() + publishPlaybackSnapshot()
+    // never leaves non-empty regions silenced once both settle.
+    {
+        pitchnet::capture::MultiRegionCaptureManager pMgr;
+        CHECK(pMgr.prepare(8000.0, 1, 64, 10));
+        auto audio = makeConstantBlock(1, 128, 0.25f);
+        std::atomic<bool> pStop{false};
+        std::thread prepThread([&]() {
+            while (!pStop.load(std::memory_order_acquire))
+                pMgr.prepare(8000.0, 1, 64, 10);
+        });
+        std::thread ingThread([&]() {
+            int k = 0;
+            while (!pStop.load(std::memory_order_acquire))
+            {
+                pMgr.ingestRegionAudio(static_cast<std::int64_t>((k++ % 4) * 256),
+                                       audio, 8000.0, /*markDirty=*/false);
+                pMgr.publishPlaybackSnapshot(8000.0);
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        pStop.store(true, std::memory_order_release);
+        prepThread.join();
+        ingThread.join();
+        pMgr.publishPlaybackSnapshot(8000.0);
+        CHECK(pMgr.getRegionCount() > 0);
+        CHECK(pMgr.hasPlaybackSnapshot());
+    }
 }
 
 } // namespace
