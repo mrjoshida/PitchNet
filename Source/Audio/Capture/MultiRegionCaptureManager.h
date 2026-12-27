@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -116,6 +117,7 @@ public:
     static constexpr int kEdgeFadeSamples = 16;
     static constexpr int kMinSamplesForEdgeFade = 64;
     static constexpr std::int64_t kMaxSerializedRegions = 4096;
+    static constexpr double kMaxTimelineHours = 24.0;
 
     MultiRegionCaptureManager();
     ~MultiRegionCaptureManager();
@@ -126,11 +128,16 @@ public:
                  int numChannels,
                  int maxBlockSize,
                  int maxCaptureSeconds = kDefaultMaxCaptureSeconds,
-                 double ringSeconds = 4.0);
+                 double ringSeconds = 4.0,
+                 const std::function<void()>& onAudioIdle = nullptr);
 
     // Capture arming/disarming (message thread safe even while processBlock runs).
-    void armCapture();
-    bool armCaptureRange(std::int64_t startSample, std::int64_t endSample);
+    void armCapture(bool* outDrainedFinalized = nullptr,
+                    bool* outFinalizedTargeted = nullptr);
+    bool armCaptureRange(std::int64_t startSample,
+                         std::int64_t endSample,
+                         bool* outDrainedFinalized = nullptr,
+                         bool* outFinalizedTargeted = nullptr);
     std::optional<std::pair<std::int64_t, std::int64_t>> getArmedTargetRange() const noexcept;
     void stopCapture();
 
@@ -227,7 +234,6 @@ private:
     };
 
     static constexpr int kDescRingCapacity = 4096;
-    static constexpr double kMaxTimelineHours = 24.0;
     static constexpr std::uint64_t kMaxSafeGeneration =
         static_cast<std::uint64_t>(std::numeric_limits<juce::int64>::max()) - 1048576ull;
 

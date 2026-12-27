@@ -197,6 +197,8 @@ EditorController::EditorController(bool enableAudioDevice)
 void EditorController::requestShutdown()
 {
   shuttingDown.store(true);
+  if (lifetimeGate)
+    lifetimeGate->alive.store(false, std::memory_order_release);
   cancelLoadingFlag.store(true);
   hostAnalysisJobId.fetch_add(1);
   if (incrementalSynth)
@@ -226,6 +228,11 @@ EditorController::~EditorController()
     auditionThread.join();
   if (prerenderThread.joinable())
     prerenderThread.join();
+  if (lifetimeGate)
+  {
+    lifetimeGate->alive.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(lifetimeGate->execMutex);
+  }
 }
 
 void EditorController::setProject(std::unique_ptr<Project> newProject)
@@ -850,9 +857,14 @@ void EditorController::setHostAudioAsync(
     originalWaveform.makeCopyOf(projectCopy->getAudioData().waveform);
 
     juce::MessageManager::callAsync(
-        [this, project = std::move(projectCopy),
+        [this, gate = lifetimeGate, project = std::move(projectCopy),
          original = std::move(originalWaveform), onComplete,
          onCancelled = std::move(options.onCancelled), jobId]() mutable {
+          if (!gate || !gate->alive.load(std::memory_order_acquire))
+            return;
+          std::lock_guard<std::mutex> lock(gate->execMutex);
+          if (!gate->alive.load(std::memory_order_acquire))
+            return;
           if (hostAnalysisJobId.load() != jobId || cancelLoadingFlag.load())
           {
             if (hostAnalysisJobId.load() == jobId)
@@ -928,7 +940,12 @@ void EditorController::classifyHostAudioAsync(
 
     const bool done = !superseded() && states.size() == clips.size();
     juce::MessageManager::callAsync(
-        [this, states = std::move(states), onComplete, jobId, done]() mutable {
+        [this, gate = lifetimeGate, states = std::move(states), onComplete, jobId, done]() mutable {
+          if (!gate || !gate->alive.load(std::memory_order_acquire))
+            return;
+          std::lock_guard<std::mutex> lock(gate->execMutex);
+          if (!gate->alive.load(std::memory_order_acquire))
+            return;
           if (hostAnalysisJobId.load() != jobId)
             return;
           isLoadingAudio = false;

@@ -441,57 +441,42 @@ void PitchNetAudioProcessor::prepareToPlay(double sampleRate,
   // Re-activation in the middle of a take means the host stopped. Finish the
   // take at the rate it was recorded at instead of letting prepare() below
   // discard it and silently re-arm.
-  adoptFinalizedCaptureTake();
+  bool adoptedTargeted = false;
+  const bool adoptedFinalized = adoptFinalizedCaptureTake(&adoptedTargeted);
   bool finalizedTargeted = false;
   const bool finalizedInPrepare =
       finalizeCaptureForHostStop(/*deferAnalysis=*/true, &finalizedTargeted);
+  const bool anyFinalizedInPrepare = adoptedFinalized || finalizedInPrepare;
+  const bool anyTargetedInPrepare =
+      (adoptedFinalized && adoptedTargeted) ||
+      (finalizedInPrepare && finalizedTargeted);
 
-  if (std::isfinite(sampleRate) && sampleRate >= 8000.0 &&
-      sampleRate <= 384000.0) {
-    hostSampleRate.store(sampleRate, std::memory_order_relaxed);
-  }
-  realtimeProcessor.prepareToPlay(sampleRate, samplesPerBlock);
-  if (ipcBridge)
-    ipcBridge->refreshDescriptorAsync();
-
-  // Report zero latency — PitchNet uses pre-computed audio buffers,
-  // so output at time T corresponds to input at time T (no analysis delay).
-  setLatencySamples(0);
-
-#if JucePlugin_Enable_ARA
-  prepareToPlayForARA(sampleRate, samplesPerBlock,
-                      getMainBusNumOutputChannels(), getProcessingPrecision());
-
-  // Rebuild the headless playback buffer now that the host sample rate is known
-  // and the ARA renderers exist. This makes UI-closed playback ready at the
-  // correct rate (fixing the buzz that came from falling back to the raw ARA
-  // source) regardless of whether state restore ran before or after this.
-  if (isPlaybackRenderer())
-    ensureHeadlessAraBinding();
-#endif
-
-  // Non-ARA multi-region capture manager. Hold captureControlLock and only
-  // resize scratch buffers / re-arm ranges when prepare() confirms audio idle.
+  // Non-ARA multi-region capture manager. Run prepare() before updating
+  // hostSampleRate or realtimeProcessor so a 50ms timeout never leaves them
+  // mismatched, and resize scratch buffers while audio is quiesced.
   bool preparedOk = false;
   bool rateChanged = false;
+  double prevCapRate = 0.0;
   {
     const juce::ScopedLock cl(captureControlLock);
     const bool wasArmed = isCaptureArmed();
-    const double prevCapRate = multiRegionCapture->getSampleRate();
+    prevCapRate = multiRegionCapture->getSampleRate();
     const auto savedTargetRange =
         wasArmed ? multiRegionCapture->getArmedTargetRange() : std::nullopt;
     const int scratchChannels = std::max(
         2, std::max(getMainBusNumInputChannels(), getMainBusNumOutputChannels()));
     const int scratchSamples = juce::jlimit(64, 1048576, samplesPerBlock);
-    if (multiRegionCapture->prepare(sampleRate, scratchChannels, scratchSamples,
-                                    MAX_CAPTURE_SECONDS)) {
-      preparedOk = true;
-      rateChanged = prevCapRate > 0.0 && sampleRate > 0.0 &&
-                    !juce::approximatelyEqual(prevCapRate, sampleRate);
+    auto resizeScratch = [this, scratchChannels, scratchSamples]() {
       capturePlaybackScratch.setSize(scratchChannels, scratchSamples);
       capturePlaybackScratch.clear();
       dryMixScratch.setSize(scratchChannels, scratchSamples);
       dryMixScratch.clear();
+    };
+    if (multiRegionCapture->prepare(sampleRate, scratchChannels, scratchSamples,
+                                    MAX_CAPTURE_SECONDS, 4.0, resizeScratch)) {
+      preparedOk = true;
+      rateChanged = prevCapRate > 0.0 && sampleRate > 0.0 &&
+                    !juce::approximatelyEqual(prevCapRate, sampleRate);
       if (wasArmed) {
         if (savedTargetRange.has_value()) {
           auto s0 = savedTargetRange->first;
@@ -519,13 +504,61 @@ void PitchNetAudioProcessor::prepareToPlay(double sampleRate,
           multiRegionCapture->armCapture();
         }
       }
-    } else if (prevCapRate > 0.0 && std::isfinite(prevCapRate)) {
-      hostSampleRate.store(prevCapRate, std::memory_order_relaxed);
     }
   }
-  if (finalizedInPrepare ||
+
+  if (preparedOk) {
+    if (std::isfinite(sampleRate) && sampleRate >= 8000.0 &&
+        sampleRate <= 384000.0) {
+      hostSampleRate.store(sampleRate, std::memory_order_relaxed);
+    }
+    realtimeProcessor.prepareToPlay(sampleRate, samplesPerBlock);
+  }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
+
+  // Report zero latency — PitchNet uses pre-computed audio buffers,
+  // so output at time T corresponds to input at time T (no analysis delay).
+  setLatencySamples(0);
+
+#if JucePlugin_Enable_ARA
+  prepareToPlayForARA(sampleRate, samplesPerBlock,
+                      getMainBusNumOutputChannels(), getProcessingPrecision());
+
+  // Rebuild the headless playback buffer now that the host sample rate is known
+  // and the ARA renderers exist. This makes UI-closed playback ready at the
+  // correct rate (fixing the buzz that came from falling back to the raw ARA
+  // source) regardless of whether state restore ran before or after this.
+  if (isPlaybackRenderer())
+    ensureHeadlessAraBinding();
+#endif
+
+  if (preparedOk && rateChanged) {
+    const double ratio = sampleRate / prevCapRate;
+    const juce::ScopedLock ql(captureQueueLock);
+    for (auto &q : dirtyRegionQueue) {
+      q.item.startSample = std::max<std::int64_t>(
+          0, static_cast<std::int64_t>(
+                 std::llround(static_cast<double>(q.item.startSample) * ratio)));
+      q.item.endSample = std::max<std::int64_t>(
+          q.item.startSample + 1,
+          static_cast<std::int64_t>(
+              std::llround(static_cast<double>(q.item.endSample) * ratio)));
+      q.item.sampleRate = sampleRate;
+    }
+    if (activeDirtyItem.has_value()) {
+      activeDirtyItem->startSample = std::max<std::int64_t>(
+          0, static_cast<std::int64_t>(std::llround(
+                 static_cast<double>(activeDirtyItem->startSample) * ratio)));
+      activeDirtyItem->endSample = std::max<std::int64_t>(
+          activeDirtyItem->startSample + 1,
+          static_cast<std::int64_t>(std::llround(
+              static_cast<double>(activeDirtyItem->endSample) * ratio)));
+    }
+  }
+  if (anyFinalizedInPrepare ||
       (preparedOk && rateChanged && multiRegionCapture->getRegionCount() > 0)) {
-    const bool useZeroMin = finalizedInPrepare ? finalizedTargeted : true;
+    const bool useZeroMin = anyFinalizedInPrepare ? anyTargetedInPrepare : true;
     if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
         mm != nullptr && mm->isThisTheMessageThread()) {
       enqueueDirtyCaptureRegions(useZeroMin ? 0.0 : 0.5);
@@ -568,7 +601,16 @@ void PitchNetAudioProcessor::releaseResources() {
                juce::String(static_cast<int>(multiRegionCapture->getRegionCount())));
   // Adobe Audition deactivates the plug-in when the transport stops and never
   // delivers a stopped block, so the take must be finished here.
-  adoptFinalizedCaptureTake();
+  bool adoptedTargeted = false;
+  if (adoptFinalizedCaptureTake(&adoptedTargeted)) {
+    if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+        mm != nullptr && mm->isThisTheMessageThread()) {
+      enqueueDirtyCaptureRegions(adoptedTargeted ? 0.0 : 0.5);
+      pumpDirtyCaptureRegionQueue();
+    } else {
+      dispatchFinalizedCapture(adoptedTargeted);
+    }
+  }
   finalizeCaptureForHostStop();
 #if JucePlugin_Enable_ARA
   releaseResourcesForARA();
@@ -1166,6 +1208,8 @@ bool PitchNetAudioProcessor::hasQueuedDirtyRegions() const {
 }
 
 void PitchNetAudioProcessor::startCapture() {
+  bool drainedFinalized = false;
+  bool drainedTargeted = false;
   {
     const juce::ScopedLock cl(captureControlLock);
     auto state = liveCaptureUiState;
@@ -1176,8 +1220,17 @@ void PitchNetAudioProcessor::startCapture() {
     state->timelineOffsetSeconds.store(0.0);
     pendingDisarmUi.store(false, std::memory_order_release);
     pendingRecordingUiStatus.store(false, std::memory_order_release);
-    multiRegionCapture->armCapture();
+    multiRegionCapture->armCapture(&drainedFinalized, &drainedTargeted);
     setCaptureDrainTimerRunning(true);
+  }
+  if (drainedFinalized) {
+    if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+        mm != nullptr && mm->isThisTheMessageThread()) {
+      enqueueDirtyCaptureRegions(drainedTargeted ? 0.0 : 0.5);
+      pumpDirtyCaptureRegionQueue();
+    } else {
+      dispatchFinalizedCapture(drainedTargeted);
+    }
   }
   CAPTURE_DIAG("startCapture (armed) this=" + CAPTURE_DIAG_ID(this));
   if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
@@ -1189,9 +1242,13 @@ void PitchNetAudioProcessor::startCapture() {
 
 bool PitchNetAudioProcessor::startCaptureRange(std::int64_t startSample,
                                                std::int64_t endSample) {
+  bool drainedFinalized = false;
+  bool drainedTargeted = false;
   {
     const juce::ScopedLock cl(captureControlLock);
-    if (!multiRegionCapture->armCaptureRange(startSample, endSample))
+    if (!multiRegionCapture->armCaptureRange(startSample, endSample,
+                                             &drainedFinalized,
+                                             &drainedTargeted))
       return false;
     auto state = liveCaptureUiState;
     state->generation.fetch_add(1);
@@ -1204,6 +1261,15 @@ bool PitchNetAudioProcessor::startCaptureRange(std::int64_t startSample,
     pendingDisarmUi.store(false, std::memory_order_release);
     pendingRecordingUiStatus.store(false, std::memory_order_release);
     setCaptureDrainTimerRunning(true);
+  }
+  if (drainedFinalized) {
+    if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+        mm != nullptr && mm->isThisTheMessageThread()) {
+      enqueueDirtyCaptureRegions(drainedTargeted ? 0.0 : 0.5);
+      pumpDirtyCaptureRegionQueue();
+    } else {
+      dispatchFinalizedCapture(drainedTargeted);
+    }
   }
   CAPTURE_DIAG("startCaptureRange (armed) start=" + juce::String(startSample) +
                " end=" + juce::String(endSample));
@@ -1562,9 +1628,15 @@ void PitchNetAudioProcessor::dispatchFinalizedCapture(bool targetedRange) {
     captureTakeLauncher.triggerAsyncUpdate();
 }
 
-void PitchNetAudioProcessor::adoptFinalizedCaptureTake() {
-  if (multiRegionCapture)
-    multiRegionCapture->drainCapturedChunks(nullptr);
+bool PitchNetAudioProcessor::adoptFinalizedCaptureTake(bool *outTargeted) {
+  if (outTargeted != nullptr)
+    *outTargeted = false;
+  if (!multiRegionCapture)
+    return false;
+  bool drainedFinalized = false;
+  multiRegionCapture->drainCapturedChunks(nullptr, &drainedFinalized,
+                                          outTargeted);
+  return drainedFinalized;
 }
 
 void PitchNetAudioProcessor::storePendingCaptureTake(
@@ -1701,6 +1773,8 @@ void PitchNetAudioProcessor::enqueueDirtyCaptureRegions(
     }
   }
   multiRegionCapture->publishPlaybackSnapshot(getHostSampleRate());
+  if (multiRegionCapture->hasRetiredSnapshots())
+    setCaptureDrainTimerRunning(true);
 }
 
 void PitchNetAudioProcessor::pumpDirtyCaptureRegionQueue() {
@@ -1776,6 +1850,10 @@ void PitchNetAudioProcessor::pumpDirtyCaptureRegionQueue() {
 
     if (!haveNext) {
       activeDirtyItem.reset();
+      const bool controllerLoading =
+          araAnalysisController && araAnalysisController->isLoading();
+      if (!controllerLoading)
+        araAnalysisLoading.store(false, std::memory_order_release);
       bool hasPendingTake = false;
       {
         const juce::ScopedLock lock(pendingCaptureTakeLock);
@@ -1783,8 +1861,13 @@ void PitchNetAudioProcessor::pumpDirtyCaptureRegionQueue() {
             pendingCaptureTake && !pendingCaptureTake->analysisStarted;
       }
       if (hasPendingTake &&
-          juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+          juce::MessageManager::getInstanceWithoutCreating() != nullptr) {
         captureTakeLauncher.triggerAsyncUpdate();
+      } else if (!controllerLoading && !hasPendingTake && mainComponent) {
+        if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+            mm != nullptr && mm->isThisTheMessageThread())
+          mainComponent->hideAnalysisProgress();
+      }
       return;
     }
   }
@@ -2400,6 +2483,11 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
                 self->dirtyRegionQueue.end());
           }
         }
+      } else if (!self->dirtyRegionAnalysisActive &&
+                 self->dirtyRegionQueue.empty() &&
+                 !(self->araAnalysisController &&
+                   self->araAnalysisController->isLoading())) {
+        self->araAnalysisLoading.store(false, std::memory_order_release);
       }
     }
     self->pumpDirtyCaptureRegionQueue();
@@ -3081,6 +3169,7 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
 
 void PitchNetAudioProcessor::updateProjectStateFromEditor(
     const Project &project) {
+  const juce::ScopedLock psl(processorStateLock);
   ++araCanvasEditSerial;
   std::unique_ptr<Project> araRegionScopedProject;
 #if JucePlugin_Enable_ARA
@@ -3506,8 +3595,10 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
       mainComponent->bindRealtimeProcessor(realtimeProcessor);
     } else if (!hasEditorOpenAtomic()) {
       bindRealtimeProcessorHeadless();
-    } else if (mm != nullptr) {
-      juce::MessageManager::callAsync([gate = lifetimeGate]() {
+    } else if (hasEditorOpenAtomic() && mm != nullptr) {
+      const auto restoreGen =
+          stateRestoreGeneration.load(std::memory_order_acquire);
+      juce::MessageManager::callAsync([gate = lifetimeGate, restoreGen]() {
         if (!gate || !gate->alive.load(std::memory_order_acquire))
           return;
         std::lock_guard<std::mutex> execLock(gate->execMutex);
@@ -3515,6 +3606,9 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
             gate->owner == nullptr)
           return;
         auto *self = gate->owner;
+        if (self->stateRestoreGeneration.load(std::memory_order_acquire) !=
+            restoreGen)
+          return;
         if (self->mainComponent && self->araAnalysisProjectSnapshot) {
           self->mainComponent->restoreProjectSnapshot(
               *self->araAnalysisProjectSnapshot);
@@ -3557,7 +3651,10 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
   } else if (!hasEditorOpenAtomic() && araAnalysisProjectSnapshot) {
     bindRealtimeProcessorHeadless();
   } else if (!onMsgThreadJson && hasEditorOpenAtomic() && mmJson != nullptr) {
-    juce::MessageManager::callAsync([gate = lifetimeGate, projectJson]() {
+    const auto restoreGen =
+        stateRestoreGeneration.load(std::memory_order_acquire);
+    juce::MessageManager::callAsync(
+        [gate = lifetimeGate, projectJson, restoreGen]() {
       if (!gate || !gate->alive.load(std::memory_order_acquire))
         return;
       std::lock_guard<std::mutex> execLock(gate->execMutex);
@@ -3565,6 +3662,10 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
           gate->owner == nullptr)
         return;
       auto *self = gate->owner;
+      if (self->stateRestoreGeneration.load(std::memory_order_acquire) !=
+          restoreGen)
+        return;
+      const juce::ScopedLock psl(self->processorStateLock);
       if (self->mainComponent &&
           self->mainComponent->restoreProjectJson(projectJson)) {
         self->pendingStateJson.clear();
@@ -3598,6 +3699,7 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
 // ============================================================================
 
 void PitchNetAudioProcessor::setMainComponent(IMainView *mc) {
+  const juce::ScopedLock psl(processorStateLock);
   CAPTURE_DIAG(juce::String(mc ? "editor attached" : "editor detached") +
                " this=" + CAPTURE_DIAG_ID(this) +
                " state=" + captureDiagStateName(multiRegionCapture->getState()) +
@@ -3736,10 +3838,16 @@ juce::AudioProcessorEditor *PitchNetAudioProcessor::createEditor() {
 
 void PitchNetAudioProcessor::getStateInformation(
     juce::MemoryBlock &destData) {
+  const juce::ScopedLock psl(processorStateLock);
   destData.setSize(0);
 
   // A take claimed on the audio thread may not have been copied out yet.
-  adoptFinalizedCaptureTake();
+  bool adoptedTargeted = false;
+  if (adoptFinalizedCaptureTake(&adoptedTargeted)) {
+    pendingFinalizeMask.fetch_or(adoptedTargeted ? 1u : 2u,
+                                 std::memory_order_acq_rel);
+    setCaptureDrainTimerRunning(true);
+  }
   std::optional<PendingCaptureTake> pendingTake;
   {
     const juce::ScopedLock lock(pendingCaptureTakeLock);
@@ -3876,6 +3984,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
     // Incoming state replaces whatever this processor held, so the blob
     // cached for the previous project must not outlive it - a later save
     // could otherwise hand the host the state we just replaced.
+    stateRestoreGeneration.fetch_add(1, std::memory_order_acq_rel);
     {
       const juce::ScopedLock sl(stateCacheLock);
       cachedPluginStateKey = 0;
@@ -3938,6 +4047,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
         std::unique_lock<std::mutex> execLock;
         if (lifetimeGate)
           execLock = std::unique_lock<std::mutex>(lifetimeGate->execMutex);
+        const juce::ScopedLock psl(processorStateLock);
         const juce::ScopedLock cl(captureControlLock);
         clearUndoHistories(/*holdCaptureControlLock=*/false);
 
@@ -4014,6 +4124,10 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
             }
           } else if (magic == pitchnet::capture::MultiRegionCaptureManager::
                                   kMultiRegionCaptureMagic) {
+#if JucePlugin_Enable_ARA
+            if (isPlaybackRenderer())
+              break;
+#endif
             if (seenMultiRegionTrailer || !multiRegionCapture ||
                 !multiRegionCapture->deserializeRegions(in))
               break;
@@ -4051,6 +4165,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
   std::unique_lock<std::mutex> jsonExecLock;
   if (lifetimeGate)
     jsonExecLock = std::unique_lock<std::mutex>(lifetimeGate->execMutex);
+  const juce::ScopedLock jsonPsl(processorStateLock);
   const juce::ScopedLock jsonCaptureLock(captureControlLock);
   clearUndoHistories(/*holdCaptureControlLock=*/false);
 

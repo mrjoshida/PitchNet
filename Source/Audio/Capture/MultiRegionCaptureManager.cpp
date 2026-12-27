@@ -144,7 +144,8 @@ std::int64_t maxTimelineSamplesForRate(double sampleRate) noexcept
 {
     if (!std::isfinite(sampleRate) || sampleRate <= 0.0)
         return 0;
-    return static_cast<std::int64_t>(std::llround(sampleRate * 3600.0 * 24.0));
+    return static_cast<std::int64_t>(
+        std::llround(sampleRate * 3600.0 * MultiRegionCaptureManager::kMaxTimelineHours));
 }
 
 bool isValidSampleRate(double sr) noexcept
@@ -264,6 +265,7 @@ bool MultiRegionCaptureManager::waitForAudioIdle(std::chrono::milliseconds timeo
 
 MultiRegionCaptureManager::~MultiRegionCaptureManager()
 {
+    runtimeControl->preparing.store(true, std::memory_order_seq_cst);
     transitionControlToIdleNextGen();
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->activePlaybackPtr.store(nullptr, std::memory_order_seq_cst);
@@ -351,7 +353,8 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
                                         int numChannels,
                                         int maxBlockSize,
                                         int maxCaptureSeconds,
-                                        double ringSeconds)
+                                        double ringSeconds,
+                                        const std::function<void()>& onAudioIdle)
 {
     if (!isValidSampleRate(sampleRate))
         return false;
@@ -379,6 +382,9 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
         runtimeControl->activePlaybackPtr.store(currentSnapshot.get(), std::memory_order_seq_cst);
         return false;
     }
+
+    if (onAudioIdle)
+        onAudioIdle();
 
     transitionControlToIdleNextGen();
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
@@ -518,10 +524,15 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
     return true;
 }
 
-void MultiRegionCaptureManager::armCapture()
+void MultiRegionCaptureManager::armCapture(bool* outDrainedFinalized,
+                                           bool* outFinalizedTargeted)
 {
+    if (outDrainedFinalized != nullptr)
+        *outDrainedFinalized = false;
+    if (outFinalizedTargeted != nullptr)
+        *outFinalizedTargeted = false;
     if (controlState(runtimeControl->captureControl.load(std::memory_order_acquire)) == CaptureState::Complete)
-        drainCapturedChunks(nullptr);
+        drainCapturedChunks(nullptr, outDrainedFinalized, outFinalizedTargeted);
     const std::uint64_t idleGen = transitionControlToIdleNextGen();
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetRangeActive.store(false, std::memory_order_release);
@@ -533,8 +544,15 @@ void MultiRegionCaptureManager::armCapture()
         expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
 }
 
-bool MultiRegionCaptureManager::armCaptureRange(std::int64_t startSample, std::int64_t endSample)
+bool MultiRegionCaptureManager::armCaptureRange(std::int64_t startSample,
+                                                std::int64_t endSample,
+                                                bool* outDrainedFinalized,
+                                                bool* outFinalizedTargeted)
 {
+    if (outDrainedFinalized != nullptr)
+        *outDrainedFinalized = false;
+    if (outFinalizedTargeted != nullptr)
+        *outFinalizedTargeted = false;
     if (startSample < 0 || endSample <= startSample)
         return false;
 
@@ -547,7 +565,7 @@ bool MultiRegionCaptureManager::armCaptureRange(std::int64_t startSample, std::i
         return false;
 
     if (controlState(runtimeControl->captureControl.load(std::memory_order_acquire)) == CaptureState::Complete)
-        drainCapturedChunks(nullptr);
+        drainCapturedChunks(nullptr, outDrainedFinalized, outFinalizedTargeted);
     const std::uint64_t idleGen = transitionControlToIdleNextGen();
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetStartSample.store(startSample, std::memory_order_release);

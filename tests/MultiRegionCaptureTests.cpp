@@ -947,6 +947,39 @@ void round8PrepareRaceGenZeroAndMaxRegionCap()
         mgr.drainCapturedChunks(nullptr, &drainedFinalized, &drainedTargeted);
         CHECK(!drainedFinalized);
     }
+
+    // H1 (Round 11): armCapture / armCaptureRange propagate Complete -> Idle handoff.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(8000.0, 1, 64, 60, 1.0));
+        CHECK(mgr.armCaptureRange(0, 64));
+        mgr.processCaptureBlock(makeConstantBlock(1, 64, 0.3f), true, 0);
+        bool targeted = false;
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(targeted);
+        bool df = false, dt = false;
+        mgr.armCapture(&df, &dt);
+        CHECK(df && dt);
+
+        mgr.processCaptureBlock(makeConstantBlock(1, 64, 0.3f), true, 128);
+        mgr.processCaptureBlock(makeConstantBlock(1, 64, 0.3f), false);
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(!targeted);
+        df = false;
+        dt = true;
+        CHECK(mgr.armCaptureRange(256, 320, &df, &dt));
+        CHECK(df && !dt);
+    }
+
+    // M6 (Round 11): prepare() invokes onAudioIdle only when valid & quiesced.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        int calls = 0;
+        CHECK(!mgr.prepare(0.0, 1, 64, 60, 1.0, [&]() { ++calls; }));
+        CHECK(calls == 0);
+        CHECK(mgr.prepare(8000.0, 1, 64, 60, 1.0, [&]() { ++calls; }));
+        CHECK(calls == 1);
+    }
 }
 
 } // namespace

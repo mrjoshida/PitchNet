@@ -1345,6 +1345,43 @@ int main()
             CHECK(h3Proc->projectForPersistentState()->getNotes().size() == 3);
         }
 
+        // H1 (Round 11): Complete state followed directly by startCaptureRange() does not strand region.
+        {
+            const std::int64_t rStart = 700000;
+            const std::int64_t rEnd = 702048;
+            CHECK(proc->startCaptureRange(rStart, rEnd));
+            pumpTransport(rStart, rEnd + 512, 0.35f);
+            // Immediately re-arm another range before the 30ms drain timer fires.
+            CHECK(proc->startCaptureRange(800000, 802048));
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+            proc->stopCapture();
+            int foundCount = 0;
+            std::atomic<bool> checkDone{false};
+            std::thread checkThread([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(2, 0);
+                cli.set_read_timeout(2, 0);
+                auto st = cli.Get("/state");
+                if (st && st->status == 200)
+                {
+                    const auto j = parseJson(st->body);
+                    const auto* arr = j.getProperty("capture_regions", juce::var()).getArray();
+                    if (arr != nullptr)
+                    {
+                        for (const auto& item : *arr)
+                        {
+                            if (static_cast<juce::int64>(item.getProperty("start_sample", -1)) == rStart)
+                                ++foundCount;
+                        }
+                    }
+                }
+                checkDone.store(true);
+            });
+            waitOnMessageThread([&]() { return checkDone.load(); }, 5000);
+            checkThread.join();
+            CHECK(foundCount == 1);
+        }
+
         // Real negative pre-roll (-256) oversized block crossing sample 0 (M5 regression).
         CHECK(proc->startCaptureRange(0, 2048));
         pumpTransport(0, 2560, 0.4f);

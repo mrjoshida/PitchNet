@@ -79,6 +79,8 @@ juce::String ProcessorIpcBridge::getTrackName() const
     if (mm == nullptr || !mm->isThisTheMessageThread())
         return "PitchNet";
 
+    const juce::ScopedLock psl(processor.processorStateLock);
+
 #if JucePlugin_Enable_ARA
     if (processor.activeModification != nullptr)
     {
@@ -335,6 +337,7 @@ bool ProcessorIpcBridge::shouldPublishDescriptor() const
 
 Project* ProcessorIpcBridge::getProjectForRegionKey(const juce::String& regionKey)
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
 #if JucePlugin_Enable_ARA
     if (regionKey.isNotEmpty())
     {
@@ -360,6 +363,7 @@ Project* ProcessorIpcBridge::getProjectForRegionKey(const juce::String& regionKe
 
 Project* ProcessorIpcBridge::getActiveProject()
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
     if (processor.mainComponent != nullptr)
     {
         if (auto* uiProject = processor.mainComponent->getProject())
@@ -389,6 +393,7 @@ Project* ProcessorIpcBridge::getActiveProject()
 
 PitchUndoManager* ProcessorIpcBridge::getActiveUndoManager()
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
 #if JucePlugin_Enable_ARA
     const bool nonRegionFallback =
         processor.mainComponent != nullptr &&
@@ -419,6 +424,7 @@ PitchUndoManager* ProcessorIpcBridge::getActiveUndoManager()
 
 void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged, bool needsResynthesis)
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
     if (processor.mainComponent != nullptr && processor.mainComponent->getProject() == &project)
     {
         processor.mainComponent->onExternalProjectMutation(noteListChanged);
@@ -566,6 +572,7 @@ void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged,
 CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSample,
                                                              juce::int64 endSample)
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
     if (startSample < 0 || endSample <= startSample)
         return {false, {}, "Invalid sample range."};
     if (isInteractiveDragActive())
@@ -711,6 +718,18 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
                         return {false, {}, "Analysis is already in progress."};
 
                     const int sliceSamples = localEnd - localStart;
+                    const double localStartSec =
+                        static_cast<double>(localStart) / rateD;
+                    constexpr double kMaxContiguousAnalysisSamples = 86400000.0;
+                    const double estEndSamples =
+                        localStartSec * static_cast<double>(SAMPLE_RATE) +
+                        (static_cast<double>(sliceSamples) * static_cast<double>(SAMPLE_RATE) / rateD);
+                    if (!std::isfinite(estEndSamples) ||
+                        estEndSamples > kMaxContiguousAnalysisSamples)
+                    {
+                        return {false, {}, "Requested region exceeds the 30-minute contiguous analysis ceiling."};
+                    }
+
                     juce::AudioBuffer<float> slice(recorded.getNumChannels(), sliceSamples);
                     for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
                         slice.copyFrom(ch, 0, recorded, ch, localStart, sliceSamples);
@@ -718,8 +737,6 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
                     // Re-analyze the sub-range directly into the legacy project without
                     // populating multiRegionCapture (which would switch playback sparse
                     // and silence samples outside the sub-range).
-                    const double localStartSec =
-                        static_cast<double>(localStart) / rateD;
                     processor.requestCapturedAudioAnalysis(slice, rateD,
                                                            localStartSec);
                     return {true, "reanalysis_triggered", {}};

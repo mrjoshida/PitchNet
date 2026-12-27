@@ -298,6 +298,12 @@ private:
   juce::String device = "CPU";
   int deviceId = 0;
 
+  struct LifetimeGate
+  {
+    std::mutex execMutex;
+    std::atomic<bool> alive{true};
+  };
+  std::shared_ptr<LifetimeGate> lifetimeGate = std::make_shared<LifetimeGate>();
   std::atomic<bool> shuttingDown{false};
   bool polyphonicAnalysisEnabled = false;
   bool deferPolyphonicMasks = false;

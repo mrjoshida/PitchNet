@@ -480,8 +480,9 @@ private:
                                double sampleRate,
                                double timelineOffsetSeconds);
   /** Any thread but the audio thread. Copy out a take the audio thread
-   *  claimed, before prepareToPlay() can discard the capture buffer. */
-  void adoptFinalizedCaptureTake();
+   *  claimed, before prepareToPlay() can discard the capture buffer.
+   *  Returns true if a Complete -> Idle finalized take was drained. */
+  bool adoptFinalizedCaptureTake(bool *outTargeted = nullptr);
   /** Message thread. */
   void handleCaptureTakeLauncher();
 
@@ -732,6 +733,8 @@ private:
     std::optional<AnalysisModeState> modeOverride;
     bool replaceWholeProject = false;
   };
+  mutable juce::CriticalSection processorStateLock;
+  std::atomic<std::uint64_t> stateRestoreGeneration{0};
   juce::CriticalSection captureControlLock;
   std::atomic<unsigned int> pendingFinalizeMask{0};
   mutable juce::CriticalSection captureQueueLock;
