@@ -1139,14 +1139,102 @@ int main()
             gainParam->setValueNotifyingHost(gainParam->convertTo0to1(0.0f));
         }
 
+        // 3b. Verify dryWet=50% across sparse region + gap and GET /notes shape.
+        {
+            auto* dwParam = proc->getAPVTS().getParameter(PitchNetAudioProcessor::PARAM_DRY_WET);
+            CHECK(dwParam != nullptr);
+            dwParam->setValueNotifyingHost(dwParam->convertTo0to1(50.0f));
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            playHead.playing = true;
+            playHead.samplePos = 490000;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 512; ++i)
+                    buf.setSample(ch, i, 0.0f);
+            proc->processBlock(buf, midi);
+            // 50% dry (0) + 50% wet (~0.5 amp) -> magnitude ~0.25 (half of dryWet=100%).
+            const float mag50 = buf.getMagnitude(0, 512);
+            CHECK(mag50 > 0.18f && mag50 < 0.32f);
+            dwParam->setValueNotifyingHost(dwParam->convertTo0to1(100.0f));
+
+            std::atomic<bool> notesOk{false};
+            std::atomic<bool> notesDone{false};
+            std::thread notesThread([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                auto res = cli.Get("/notes");
+                if (res && res->status == 200)
+                {
+                    const auto parsedNotes = parseJson(res->body);
+                    notesOk.store(parsedNotes.isArray());
+                }
+                notesDone.store(true);
+            });
+            waitOnMessageThread([&]() { return notesDone.load(); }, 5000);
+            notesThread.join();
+            CHECK(notesOk.load());
+        }
+
         // 4. Re-trigger POST /capture/regions on existing Region 1 -> reanalysis_triggered
         postCapture(48000, 96000, status, mode);
         CHECK(status == 200 && mode == "reanalysis_triggered");
 
-        // 5. Save & reload state into a fresh processor -> restores both sparse regions and playback
+        // 5. setStateInformation() while armed MUST disarm active capture before restoring.
         juce::MemoryBlock savedState;
         proc->getStateInformation(savedState);
+        CHECK(proc->startCaptureRange(100000, 120000));
+        CHECK(proc->isCaptureArmed());
+        proc->setStateInformation(savedState.getData(), static_cast<int>(savedState.getSize()));
+        CHECK(!proc->isCaptureArmed());
         proc.reset();
+
+        // 6. Existing-project fallback at 48 kHz must NOT double-scale start_sample (H1 regression).
+        {
+            auto fbProc = std::make_unique<PitchNetAudioProcessor>();
+            MockPlayHead fbPlayHead;
+            fbProc->setPlayHead(&fbPlayHead);
+            fbProc->prepareToPlay(48000.0, 512);
+            juce::AudioProcessor::TrackProperties fbProps;
+            fbProps.name = "Fallback 48k";
+            fbProc->updateTrackProperties(fbProps);
+            auto fbProj = makeSyntheticProject(); // sampleRate = 44100
+            fbProc->updateProjectStateFromEditor(fbProj);
+            waitOnMessageThread([&]() {
+                return capDir.findChildFiles(juce::File::findFiles, false, "*.json").size() == 1;
+            }, 5000);
+            const int fbPort = static_cast<int>(
+                parseJson(capDir.findChildFiles(juce::File::findFiles, false, "*.json")
+                              .getFirst().loadFileAsString().toStdString())
+                    .getProperty("port", 0));
+            CHECK(fbPort > 0);
+            int fbStatus = 0;
+            juce::int64 fbStart = -1;
+            std::atomic<bool> fbDone{false};
+            std::thread fbThread([&]() {
+                httplib::Client cli("127.0.0.1", fbPort);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                auto r = cli.Post("/capture/regions",
+                                  "{\"start_sample\":48000,\"end_sample\":64000}",
+                                  "application/json");
+                fbStatus = r ? r->status : -1;
+                auto st = cli.Get("/state");
+                if (st && st->status == 200)
+                {
+                    const auto j = parseJson(st->body);
+                    const auto crVar = j.getProperty("capture_regions", juce::var());
+                    const auto* arr = crVar.getArray();
+                    if (arr != nullptr && arr->size() >= 1)
+                        fbStart = static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1));
+                }
+                fbDone.store(true);
+            });
+            waitOnMessageThread([&]() { return fbDone.load(); }, 10000);
+            fbThread.join();
+            CHECK(fbStatus == 200);
+            CHECK(std::abs(fbStart - 48000) <= 2); // NOT 52245 (double-scaled)
+        }
 
         auto reloaded = std::make_unique<PitchNetAudioProcessor>();
         MockPlayHead playHead2;

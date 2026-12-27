@@ -371,6 +371,8 @@ public:
   void startCapture();
   bool startCaptureRange(std::int64_t startSample, std::int64_t endSample);
   void stopCapture();
+  void setCaptureDrainTimerRunning(bool shouldRun);
+  bool hasQueuedDirtyRegions() const;
   void enqueueDirtyCaptureRegions(double minSecondsToKeep);
   void pumpDirtyCaptureRegionQueue();
   void syncMultiRegionProcessedAudio(const Project &project);
@@ -571,6 +573,7 @@ private:
   mutable bool araAnalysisProjectJsonValid = false;
   // Last blob handed to the host, keyed by content. Costs one extra resident
   // copy of the plug-in state in exchange for making repeat host saves free.
+  mutable juce::CriticalSection stateCacheLock;
   juce::MemoryBlock cachedPluginStateBlock;
   std::uint64_t cachedPluginStateKey = 0;
   std::atomic<bool> araRenderPendingRerun{false};
@@ -709,11 +712,13 @@ private:
   juce::AudioBuffer<float> dryMixScratch;
   std::atomic<bool> captureFinalizedPending{false};
   std::atomic<bool> captureFinalizedWasTargeted{false};
+  mutable juce::CriticalSection captureQueueLock;
   std::deque<pitchnet::capture::DirtyRegionWorkItem> dirtyRegionQueue;
   bool dirtyRegionAnalysisActive = false;
-  std::uint64_t captureAnalysisJobId = 0;
+  std::atomic<std::uint64_t> captureAnalysisJobId{0};
   std::optional<AnalysisModeState> pendingReanalyzeMode;
   bool pendingReanalyzeReplaceProject = false;
+  std::uint64_t lastReportedDroppedBlocks = 0;
   // Audio-thread-only change detectors for CAPTURE_DIAG (issue #19).
   int captureDiagLastSignature = -1;
   int captureDiagLastSecondsBucket = -1;
@@ -773,6 +778,12 @@ private:
     PitchNetAudioProcessor *owner = nullptr;
   };
   std::shared_ptr<GhostPublishTarget> ghostPublishTarget;
+  struct ProcessorLifetimeGate {
+    std::mutex execMutex;
+    std::atomic<bool> alive{true};
+    PitchNetAudioProcessor *owner = nullptr;
+  };
+  std::shared_ptr<ProcessorLifetimeGate> lifetimeGate;
   std::atomic<bool> atomicHasEditor{false};
   std::atomic<bool> atomicHasCachedProject{false};
   std::atomic<bool> atomicHasHydratedProject{false};

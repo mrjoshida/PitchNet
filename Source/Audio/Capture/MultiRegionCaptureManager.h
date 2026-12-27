@@ -131,9 +131,11 @@ public:
     void processCaptureBlock(const juce::AudioBuffer<float>& input,
                              bool hostIsPlaying,
                              std::optional<std::int64_t> hostSamplePosition = std::nullopt) noexcept;
+    std::uint64_t getFinalizeRequestGeneration() const noexcept;
     bool shouldFinalize() const noexcept;
     bool consumeDrainNotification() noexcept { return drainNotified.exchange(false, std::memory_order_acq_rel); }
-    bool finalizeCapture() noexcept;
+    bool finalizeCapture(bool* outWasTargetedRange = nullptr,
+                         std::uint64_t expectedGeneration = 0) noexcept;
     bool wasLastArmTargetedRange() const noexcept { return lastArmWasTargetedRange.load(std::memory_order_acquire); }
 
     // Audio-thread sparse playback (lock-free, allocation-free; output must be pre-sized).
@@ -203,13 +205,30 @@ private:
         std::uint64_t generation = 0;
     };
 
-    static constexpr std::uint64_t makeControl(std::uint64_t gen, CaptureState st) noexcept
+    struct AudioRuntimeControl
     {
-        return (gen << 2) | (static_cast<std::uint64_t>(st) & 0x3ull);
+        std::atomic<int> playbackInFlight{0};
+        std::atomic<int> captureInFlight{0};
+        std::int64_t playbackReadPosition = 0;
+        bool playbackReadPositionValid = false;
+    };
+
+    // Bits 0..1: CaptureState, Bit 2: targetedRange, Bits 3..63: monotonic generation (>= 1).
+    static constexpr std::uint64_t makeControl(std::uint64_t gen,
+                                               CaptureState st,
+                                               bool targeted = false) noexcept
+    {
+        return (gen << 3) |
+               (targeted ? 0x4ull : 0x0ull) |
+               (static_cast<std::uint64_t>(st) & 0x3ull);
     }
     static constexpr std::uint64_t controlGen(std::uint64_t ctrl) noexcept
     {
-        return ctrl >> 2;
+        return ctrl >> 3;
+    }
+    static constexpr bool controlTargeted(std::uint64_t ctrl) noexcept
+    {
+        return (ctrl & 0x4ull) != 0;
     }
     static constexpr CaptureState controlState(std::uint64_t ctrl) noexcept
     {
@@ -217,6 +236,7 @@ private:
     }
     std::uint64_t transitionControlToIdleNextGen() noexcept;
     void updateAtomicMetricsLocked() noexcept;
+    bool waitForAudioIdle(std::chrono::milliseconds timeout) const noexcept;
 
     bool ingestSamplesLocked(std::int64_t hostStartSample,
                              const juce::AudioBuffer<float>& audio,
@@ -228,13 +248,12 @@ private:
                                 int numSamples,
                                 std::int64_t hostStartSample,
                                 std::uint64_t gen) noexcept;
-    void drainFifoLocked(std::vector<DrainedChunk>* outChunks, bool discardAll);
+    void drainFifoLocked(std::vector<DrainedChunk>* outChunks, bool discardAll, std::uint64_t expectedGen);
 
     static constexpr int kDescRingCapacity = 4096;
     static constexpr double kMaxTimelineHours = 24.0;
 
-    // Low 2 bits store CaptureState; upper 62 bits store monotonic generation (>= 1).
-    std::atomic<std::uint64_t> captureControl{makeControl(1, CaptureState::Idle)};
+    std::atomic<std::uint64_t> captureControl{makeControl(1, CaptureState::Idle, false)};
     std::atomic<std::uint64_t> finalizeRequestGeneration{0};
     std::atomic<bool> drainNotified{false};
     std::atomic<bool> targetRangeActive{false};
@@ -253,8 +272,6 @@ private:
     std::optional<std::int64_t> audioExpectedHostPos;
     std::int64_t audioFallbackCursor = 0;
     std::uint64_t audioObservedGeneration = 0;
-    std::int64_t playbackReadPosition = 0;
-    bool playbackReadPositionValid = false;
 
     // Lock-free SPSC rings allocated exclusively in prepare().
     juce::AbstractFifo sampleFifo{1};
@@ -275,7 +292,7 @@ private:
     std::shared_ptr<const SparsePlaybackTimeline> currentSnapshot;
     std::vector<std::shared_ptr<const SparsePlaybackTimeline>> retiredSnapshots;
     std::atomic<const SparsePlaybackTimeline*> activePlaybackPtr{nullptr};
-    std::atomic<int> audioInFlight{0};
+    std::unique_ptr<AudioRuntimeControl> runtimeControl = std::make_unique<AudioRuntimeControl>();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MultiRegionCaptureManager)
 };

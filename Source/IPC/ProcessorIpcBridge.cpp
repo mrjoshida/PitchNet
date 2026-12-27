@@ -631,6 +631,12 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
     const auto capEnd = static_cast<std::int64_t>(std::llround(static_cast<double>(endSample) * hostToCap));
     if (capStart < 0 || capEnd <= capStart)
         return {false, {}, "Requested sample range could not be represented safely."};
+    if (processor.multiRegionCapture)
+    {
+        const auto maxSpanCap = processor.multiRegionCapture->getMaxTotalCapturedSamples();
+        if (maxSpanCap > 0 && (capEnd - capStart) > maxSpanCap)
+            return {false, {}, "Requested sample range exceeds maximum capture length."};
+    }
 
     if (processor.multiRegionCapture &&
         processor.multiRegionCapture->hasRegionIntersecting(capStart, capEnd))
@@ -673,10 +679,10 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
                 for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
                     slice.copyFrom(ch, 0, recorded, ch, localStart, sliceSamples);
 
-                const auto projStart = static_cast<std::int64_t>(std::llround(
-                    (static_cast<double>(localStart) / scale) * hostToCap));
-                processor.multiRegionCapture->ingestRegionAudio(
-                    projStart, slice, static_cast<double>(rate), true);
+                // Pass localStart directly in `rate` so ingestRegionAudio scales exactly once to captureRate.
+                if (!processor.multiRegionCapture->ingestRegionAudio(
+                        static_cast<std::int64_t>(localStart), slice, static_cast<double>(rate), true))
+                    return {false, {}, "Failed to ingest project audio slice for re-analysis."};
                 processor.enqueueDirtyCaptureRegions(0.0);
                 processor.pumpDirtyCaptureRegionQueue();
                 return {true, "reanalysis_triggered", {}};

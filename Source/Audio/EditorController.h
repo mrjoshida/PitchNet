@@ -42,6 +42,9 @@ struct EditorHostAnalysisOptions
   std::optional<AnalysisMode> trackMode;
   PolyphonicDetector trackDetector = PolyphonicDetector::Harmonic;
   bool trackModeUserChosen = false;
+  // Invoked on the message thread if this analysis job is cancelled or
+  // superseded before invoking onComplete.
+  std::function<void()> onCancelled;
 };
 
 class EditorController

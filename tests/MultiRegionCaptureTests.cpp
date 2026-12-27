@@ -475,6 +475,136 @@ void fifoWrapAroundAndOverflowDropAccounting()
     CHECK(mgr.getTotalCapturedSamples() > 32768);
 }
 
+void prepareRateChangeSlicesOverallocatedProcessedAudio()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(48000.0, 1, 128, 60, 1.0);
+    auto r1 = makeConstantBlock(1, 1200, 0.25f);
+    auto r2 = makeConstantBlock(1, 300, 0.25f);
+    CHECK(mgr.ingestRegionAudio(0, r1, 48000.0, false));
+    CHECK(mgr.setRegionProcessedAudio(0, makeConstantBlock(1, 1200, 0.75f), 48000.0));
+    // Contiguous append grows processedAudio capacity in powers of 2 (> validSamples).
+    CHECK(mgr.ingestRegionAudio(1200, r2, 48000.0, false));
+    mgr.prepare(44100.0, 1, 128, 60, 1.0);
+    const auto snaps = mgr.getRegionSnapshots();
+    CHECK(snaps.size() == 1 && snaps[0].hasProcessed);
+    // Tail sample near end of region must remain non-zero (not dragged down by trailing zeros).
+    juce::AudioBuffer<float> dry = makeConstantBlock(1, 64, 0.0f);
+    juce::AudioBuffer<float> out(1, 64);
+    juce::AudioPlayHead::PositionInfo pos;
+    pos.setIsPlaying(false);
+    pos.setTimeInSamples(snaps[0].endSample - 128);
+    CHECK(mgr.processPlaybackBlock(dry, out, &pos));
+    CHECK(std::abs(out.getSample(0, 32) - 0.25f) < 0.05f);
+}
+
+void deserializeMaxBudgetRateConversionAndSnapshotInvalidation()
+{
+    pitchnet::capture::MultiRegionCaptureManager src;
+    src.prepare(96000.0, 1, 64, 1, 1.0);
+    // Fill exact 1s budget across two close regions.
+    auto r1 = makeConstantBlock(1, 48000, 0.3f);
+    auto r2 = makeConstantBlock(1, 48000, -0.3f);
+    CHECK(src.ingestRegionAudio(0, r1, 96000.0, false));
+    CHECK(src.ingestRegionAudio(48001, r2, 96000.0, false));
+    juce::MemoryBlock blob;
+    {
+        juce::MemoryOutputStream out(blob, false);
+        CHECK(src.serializeRegions(out));
+    }
+
+    pitchnet::capture::MultiRegionCaptureManager dst;
+    dst.prepare(44100.0, 1, 64, 1, 1.0);
+    CHECK(dst.ingestRegionAudio(0, makeConstantBlock(1, 1000, 0.9f), 44100.0, false));
+    dst.publishPlaybackSnapshot(44100.0);
+    CHECK(dst.hasPlaybackSnapshot());
+    {
+        juce::MemoryInputStream in(blob, false);
+        CHECK(dst.deserializeRegions(in));
+    }
+    CHECK(dst.getRegionCount() == 2);
+    CHECK(!dst.hasPlaybackSnapshot()); // stale snapshot invalidated on direct deserialize
+}
+
+void finalizeGenerationGuardAndNoPostFinalizeLeak()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(8000.0, 1, 64, 60, 1.0);
+    CHECK(mgr.armCaptureRange(0, 128));
+    auto blk = makeConstantBlock(1, 64, 0.5f);
+    mgr.processCaptureBlock(blk, true, 0);
+    mgr.processCaptureBlock(blk, true, 64);
+    const auto finGen = mgr.getFinalizeRequestGeneration();
+    CHECK(finGen != 0);
+    // Wrong expected generation must fail.
+    CHECK(!mgr.finalizeCapture(nullptr, finGen + 1));
+    bool targeted = false;
+    CHECK(mgr.finalizeCapture(&targeted, finGen));
+    CHECK(targeted);
+    // Post-finalize drain completes and advances generation to Idle so subsequent blocks drop.
+    mgr.drainCapturedChunks(nullptr);
+    CHECK(mgr.getState() == pitchnet::capture::CaptureState::Idle);
+    mgr.processCaptureBlock(blk, true, 128);
+    mgr.drainCapturedChunks(nullptr);
+    CHECK(mgr.getTotalCapturedSamples() == 128);
+
+    // Re-arming after an abandoned unfinalized arm discards the abandoned chunks.
+    mgr.armCapture();
+    mgr.processCaptureBlock(blk, true, 2000);
+    CHECK(mgr.armCaptureRange(4000, 4064));
+    mgr.processCaptureBlock(blk, true, 4000);
+    bool t2 = false;
+    CHECK(mgr.finalizeCapture(&t2));
+    CHECK(t2);
+    mgr.drainCapturedChunks(nullptr);
+    const auto snaps = mgr.getRegionSnapshots();
+    CHECK(snaps.size() == 2);
+    CHECK(snaps[0].startSample == 0 && snaps[1].startSample == 4000);
+}
+
+void aliasedPlaybackAndOverMaxChannelsRejected()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(8000.0, 2, 64, 60, 1.0);
+    CHECK(!mgr.ingestRegionAudio(0, makeConstantBlock(33, 64, 0.2f), 8000.0, false));
+    CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(2, 128, 0.4f), 8000.0, false));
+    mgr.publishPlaybackSnapshot(8000.0);
+
+    // Aliased &input == &output must not trigger overlapping memcpy and must still output region audio.
+    juce::AudioBuffer<float> buf = makeConstantBlock(2, 64, 0.1f);
+    juce::AudioPlayHead::PositionInfo pos;
+    pos.setIsPlaying(false);
+    pos.setTimeInSamples(32);
+    CHECK(mgr.processPlaybackBlock(buf, buf, &pos));
+    CHECK(std::abs(buf.getSample(0, 32) - 0.4f) < 1e-5f);
+}
+
+void syncProcessedAudioToleratesOneSampleRoundingMismatch()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(48000.0, 1, 64, 60, 1.0);
+    // 48kHz -> 44.1kHz counterexample: pEnd = llround(88212.8625) = 88213 vs projSamples = 88212.
+    CHECK(mgr.ingestRegionAudio(48007, makeConstantBlock(1, 48007, 0.2f), 48000.0, false));
+    Project proj;
+    auto& ad = proj.getAudioData();
+    ad.sampleRate = 44100;
+    ad.waveform = makeConstantBlock(1, 88212, 0.8f);
+    mgr.syncProcessedAudioFromProject(proj);
+    CHECK(mgr.getRegionSnapshots()[0].hasProcessed);
+}
+
+void maxTotalCapturedSamplesBudgetRejection()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(8000.0, 1, 64, 1, 1.0); // 8000 sample max budget
+    CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(1, 8000, 0.2f), 8000.0, false));
+    // Disjoint addition exceeds budget.
+    CHECK(!mgr.ingestRegionAudio(10000, makeConstantBlock(1, 1, 0.3f), 8000.0, false));
+    // In-place punch-in overwrite adds 0 net samples and succeeds.
+    CHECK(mgr.ingestRegionAudio(1000, makeConstantBlock(1, 500, -0.3f), 8000.0, true));
+    CHECK(mgr.getTotalCapturedSamples() == 8000);
+}
+
 } // namespace
 
 int main()
@@ -491,6 +621,12 @@ int main()
     syncProcessedAudioSkipsDirtyAndPartialRegions();
     monoToStereoContiguousAppendDuplicatesChannel0();
     fifoWrapAroundAndOverflowDropAccounting();
+    prepareRateChangeSlicesOverallocatedProcessedAudio();
+    deserializeMaxBudgetRateConversionAndSnapshotInvalidation();
+    finalizeGenerationGuardAndNoPostFinalizeLeak();
+    aliasedPlaybackAndOverMaxChannelsRejected();
+    syncProcessedAudioToleratesOneSampleRoundingMismatch();
+    maxTotalCapturedSamplesBudgetRejection();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

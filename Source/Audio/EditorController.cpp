@@ -746,6 +746,8 @@ void EditorController::setHostAudioAsync(
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
       isLoadingAudio = false;
+      if (options.onCancelled && !shuttingDown.load())
+        juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
     }
 
@@ -769,6 +771,8 @@ void EditorController::setHostAudioAsync(
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
       isLoadingAudio = false;
+      if (options.onCancelled && !shuttingDown.load())
+        juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
     }
 
@@ -830,6 +834,8 @@ void EditorController::setHostAudioAsync(
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
       isLoadingAudio = false;
+      if (options.onCancelled && !shuttingDown.load())
+        juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
     }
 
@@ -841,9 +847,14 @@ void EditorController::setHostAudioAsync(
 
     juce::MessageManager::callAsync(
         [this, project = std::move(projectCopy),
-         original = std::move(originalWaveform), onComplete, jobId]() mutable {
+         original = std::move(originalWaveform), onComplete,
+         onCancelled = std::move(options.onCancelled), jobId]() mutable {
           if (hostAnalysisJobId.load() != jobId)
+          {
+            if (onCancelled)
+              onCancelled();
             return;
+          }
           setProject(std::move(project));
           isLoadingAudio = false;
           if (onComplete)
