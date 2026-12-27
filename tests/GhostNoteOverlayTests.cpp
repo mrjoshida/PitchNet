@@ -144,6 +144,12 @@ int main()
         CHECK(afterMeta[1]->hasHostColour);
         CHECK(afterMeta[1]->revision > rev2);
 
+        // Colour-only update with empty name preserves existing trackName
+        bus.updateTrackMetadata("inst-b", "", juce::Colour(0xFFF59B6Eu));
+        const auto afterColourOnly = bus.getSiblingSnapshots("");
+        CHECK(afterColourOnly[1]->trackName == "Beta Harm");
+        CHECK(afterColourOnly[1]->colour == juce::Colour(0xFFF59B6Eu));
+
         bus.removeInstance("inst-a");
         CHECK(bus.getSiblingSnapshots("").size() == 1);
         listener.reset();
@@ -166,10 +172,10 @@ int main()
         const auto i1 = pitchnet::ghost::computeOverlappingIntervalSemitones(g1, active, 0.5);
         CHECK(i1.has_value() && *i1 == 3);
 
-        // Equal overlap (0.2s on C4 and 0.2s on E4); midpoint closer to C4 -> 67 - 60 = 7 (P5)
+        // Equal overlap (0.2s on C4 and 0.2s on E4); midpoint 0.5 is equidistant from C4 (0.25) and E4 (0.75)
         const auto gTie = pitchnet::ghost::GhostNote{0.3, 0.4, 67.0f, false};
         const auto iTie = pitchnet::ghost::computeOverlappingIntervalSemitones(gTie, active, 0.5);
-        CHECK(iTie.has_value() && *iTie == 3 || *iTie == 7); // exact midpoint 0.5 -> either 0.25 dist tie
+        CHECK(iTie.has_value() && (*iTie == 3 || *iTie == 7));
 
         // Overlaps only breath note -> nullopt
         const auto gBreath = pitchnet::ghost::GhostNote{1.05, 0.3, 71.0f, false};
@@ -218,7 +224,9 @@ int main()
             }
         });
         publisher.join();
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(40);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        while (asyncCalls.load() < 1 && std::chrono::steady_clock::now() < deadline)
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
         CHECK(asyncCalls.load() >= 1);
         asyncListener.reset();
 
@@ -363,8 +371,20 @@ int main()
             juce::Image smallTarget(juce::Image::ARGB, 16, 16, true);
             juce::Graphics hg(smallTarget);
             renderer.setSnapshots({ghostSnap});
+            const int prevCount = renderer.getCacheRebuildCount();
             renderer.drawGhostNotes(hg, mapper, hugeArea);
-            CHECK(renderer.getCacheRebuildCount() >= 4);
+            CHECK(renderer.getCacheRebuildCount() == prevCount + 1);
+        }
+
+        // Extreme viewport (>16384 axis) clamps scale without overflow
+        {
+            const juce::Rectangle<int> extremeArea(0, 0, 20000, 200);
+            juce::Image smallTarget(juce::Image::ARGB, 16, 16, true);
+            juce::Graphics eg(smallTarget);
+            renderer.setSnapshots({ghostSnap});
+            const int prevCount = renderer.getCacheRebuildCount();
+            renderer.drawGhostNotes(eg, mapper, extremeArea);
+            CHECK(renderer.getCacheRebuildCount() == prevCount + 1);
         }
     }
 

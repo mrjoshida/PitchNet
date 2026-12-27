@@ -76,7 +76,7 @@ public:
     ScopedListener addListener(std::function<void()> callback);
 
     std::uint64_t publishSnapshot(SharedTrackSnapshot snapshot);
-    void updateTrackMetadata(const juce::String& instanceId,
+    bool updateTrackMetadata(const juce::String& instanceId,
                              const juce::String& trackName,
                              std::optional<juce::Colour> hostColour);
     void removeInstance(const juce::String& instanceId);

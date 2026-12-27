@@ -338,27 +338,36 @@ void PitchNetAudioProcessor::updateTrackProperties(
   std::optional<juce::Colour> colourCopy;
   bool changed = false;
   if (properties.name.has_value() || properties.colourARGB.has_value()) {
+    bool nameChanged = false;
+    bool colourChanged = false;
     {
       const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
-      if (properties.name.has_value())
+      if (properties.name.has_value() && hostTrackName != *properties.name) {
         hostTrackName = *properties.name;
+        nameChanged = true;
+      }
       if (properties.colourARGB.has_value()) {
         const juce::Colour col(*properties.colourARGB);
-        if (col.getAlpha() > 0)
-          hostTrackColour = col.withAlpha(1.0f);
-        else
-          hostTrackColour = std::nullopt;
+        const std::optional<juce::Colour> nextColour =
+            col.getAlpha() > 0 ? std::optional<juce::Colour>(col.withAlpha(1.0f))
+                               : std::nullopt;
+        if (hostTrackColour != nextColour) {
+          hostTrackColour = nextColour;
+          colourChanged = true;
+        }
       }
       nameCopy = hostTrackName;
       colourCopy = hostTrackColour;
-      changed = true;
+      changed = nameChanged || colourChanged;
     }
     if (changed) {
-      pitchnet::ghost::SharedNoteSummaryBus::getInstance().updateTrackMetadata(
-          instanceUuid, nameCopy, colourCopy);
-      publishGhostNoteSummaryAsync();
+      const bool hadSnapshot =
+          pitchnet::ghost::SharedNoteSummaryBus::getInstance().updateTrackMetadata(
+              instanceUuid, nameCopy, colourCopy);
+      if (!hadSnapshot || (nameChanged && nameCopy.isEmpty()))
+        publishGhostNoteSummaryAsync();
     }
-    if (properties.name.has_value() && ipcBridge)
+    if (nameChanged && ipcBridge)
       ipcBridge->refreshDescriptorAsync();
   }
 }
@@ -1714,6 +1723,7 @@ void PitchNetAudioProcessor::finishCapturePolyphonicRestore(
     else if (araAnalysisProjectSnapshot)
       requestPluginProjectRender(*araAnalysisProjectSnapshot);
   }
+  publishGhostNoteSummary();
 }
 
 void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
@@ -2741,6 +2751,7 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
     if (!isPlaybackRenderer())
 #endif
       realtimeProcessor.waitForPendingUpdate();
+    publishGhostNoteSummary();
     return true;
   }
 
@@ -2773,6 +2784,7 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
   if (!isPlaybackRenderer())
 #endif
     realtimeProcessor.waitForPendingUpdate();
+  publishGhostNoteSummary();
 
   return true;
 }
@@ -4078,6 +4090,7 @@ void PitchNetAudioProcessor::releaseAraModificationCanvas(
   activeRegionKey.clear();
   activeRegionSelector.clear();
   canvasShowsActiveAraRegion = false;
+  removeGhostNoteSummary();
   if (ipcBridge)
     ipcBridge->refreshDescriptorAsync();
 }
@@ -4455,6 +4468,8 @@ void PitchNetAudioProcessor::finishPolyphonicAraRestore(
       component->repaint();
   if (polyphonicRenderAfterRestore.erase(regionKey) > 0 && onCanvas)
     requestPluginProjectRender(*project);
+  if (regionKey == activeRegionKey)
+    publishGhostNoteSummary();
 }
 
 bool PitchNetAudioProcessor::araRegionProjectAppearsToCover(

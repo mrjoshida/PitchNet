@@ -7,18 +7,17 @@
 #include "../UI/IMainView.h"
 #include "../Models/SharedNoteSummaryBus.h"
 #include "../Undo/PitchUndoManager.h"
-#include <optional>
-#include <set>
 #include "HostCompatibility.h"
 #include "NonAraCaptureController.h"
 #include <atomic>
 #include <functional>
-#include <optional>
-#include <map>
-#include <mutex>
-#include <set>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <utility>
 
 class EditorController;
 class Project;

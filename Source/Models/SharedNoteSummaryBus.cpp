@@ -119,13 +119,13 @@ std::uint64_t SharedNoteSummaryBus::publishSnapshot(SharedTrackSnapshot snapshot
     return rev;
 }
 
-void SharedNoteSummaryBus::updateTrackMetadata(
+bool SharedNoteSummaryBus::updateTrackMetadata(
     const juce::String& instanceId,
     const juce::String& trackName,
     std::optional<juce::Colour> hostColour)
 {
     if (instanceId.isEmpty())
-        return;
+        return false;
 
     std::vector<std::shared_ptr<ScopedListener::Record>> targets;
     bool updated = false;
@@ -133,10 +133,13 @@ void SharedNoteSummaryBus::updateTrackMetadata(
         std::lock_guard<std::mutex> lock(busMutex);
         auto it = snapshots.find(instanceId);
         if (it == snapshots.end() || !it->second)
-            return;
+            return false;
 
         SharedTrackSnapshot copy = *it->second;
-        const juce::String nextName = trackName.isNotEmpty() ? trackName : "PitchNet";
+        const juce::String nextName =
+            trackName.isNotEmpty()
+                ? trackName
+                : (copy.trackName.isNotEmpty() ? copy.trackName : "PitchNet");
         const bool nextHasHost = hostColour.has_value();
         const juce::Colour nextColour =
             nextHasHost ? *hostColour : pickGhostTrackColour(instanceId);
@@ -144,7 +147,7 @@ void SharedNoteSummaryBus::updateTrackMetadata(
             copy.hasHostColour == nextHasHost &&
             copy.colour == nextColour)
         {
-            return;
+            return true;
         }
 
         copy.trackName = nextName;
@@ -158,6 +161,7 @@ void SharedNoteSummaryBus::updateTrackMetadata(
 
     if (updated)
         notifyListeners(std::move(targets));
+    return true;
 }
 
 void SharedNoteSummaryBus::removeInstance(const juce::String& instanceId)

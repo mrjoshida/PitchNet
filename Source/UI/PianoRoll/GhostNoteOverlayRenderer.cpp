@@ -90,7 +90,7 @@ void GhostNoteOverlayRenderer::drawGhostNotes(
         physicalScale = std::min(physicalScale, maxAxisDim / hF);
     if (wF * hF * physicalScale * physicalScale > maxPixels)
         physicalScale = std::min(physicalScale, std::sqrt(maxPixels / (wF * hF)));
-    physicalScale = std::max(0.25f, physicalScale);
+    physicalScale = std::max(1.0f / std::max(wF, hF), physicalScale);
 
     const double originScrollX = std::trunc(mapper.getScrollX());
     const double originScrollY = std::trunc(mapper.getScrollY());
@@ -191,12 +191,19 @@ void GhostNoteOverlayRenderer::drawGhostNotes(
     }
 
     juce::Graphics::ScopedSaveState saved(g);
+    g.reduceClipRegion(juce::Rectangle<int>(
+        static_cast<int>(originScrollX),
+        static_cast<int>(originScrollY),
+        key.width,
+        key.height));
     g.setOpacity(1.0f);
+    const float dstW = static_cast<float>(ghostLayer.getWidth()) / physicalScale;
+    const float dstH = static_cast<float>(ghostLayer.getHeight()) / physicalScale;
     g.drawImage(ghostLayer,
                 static_cast<float>(originScrollX),
                 static_cast<float>(originScrollY),
-                static_cast<float>(key.width),
-                static_cast<float>(key.height),
+                dstW,
+                dstH,
                 0, 0,
                 ghostLayer.getWidth(),
                 ghostLayer.getHeight());
@@ -264,11 +271,29 @@ void GhostNoteOverlayRenderer::drawIntervalBadges(
         activeNotes.reserve(activeProject.getNotes().size());
         for (const auto& note : activeProject.getNotes())
         {
-            if (note.isRest() || pitchnet::ghost::isGhostNoteBreathOrSibilant(activeProject, note))
+            if (note.isRest())
                 continue;
-            appendActiveNote(static_cast<double>(framesToSeconds(note.getVisualStartFrame())),
-                             static_cast<double>(framesToSeconds(note.getVisualEndFrame())),
-                             note.getAdjustedMidiNote());
+            double startProject = static_cast<double>(framesToSeconds(note.getVisualStartFrame()));
+            double endProject = static_cast<double>(framesToSeconds(note.getVisualEndFrame()));
+            if (!std::isfinite(startProject) || !std::isfinite(endProject))
+                continue;
+            if (activeClipSpanProject.has_value())
+            {
+                startProject = std::max(startProject, activeClipSpanProject->first);
+                endProject = std::min(endProject, activeClipSpanProject->second);
+            }
+            const double dur = endProject - startProject;
+            if (dur <= 0.0)
+                continue;
+            const double startHost = mapper.projectToTimeline(startProject);
+            if (startHost + dur <= visibleHostStart || startHost >= visibleHostEnd)
+                continue;
+            if (pitchnet::ghost::isGhostNoteBreathOrSibilant(activeProject, note))
+                continue;
+            const float midi = note.getAdjustedMidiNote();
+            if (!std::isfinite(midi))
+                continue;
+            activeNotes.push_back({startHost, dur, midi, false});
         }
     }
 

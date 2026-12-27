@@ -643,6 +643,30 @@ int main()
         const auto ghostDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
                                   .getChildFile("pitchnet_ghost_ipc_" + juce::Uuid().toDashedString());
         ghostDir.createDirectory();
+
+        struct EnvGuard
+        {
+            std::optional<std::string> previous;
+            EnvGuard()
+            {
+                if (const char* cur = std::getenv("PITCHNET_IPC_DIR"))
+                    previous = std::string(cur);
+            }
+            ~EnvGuard()
+            {
+#if JUCE_WINDOWS
+                if (previous.has_value())
+                    ::_putenv_s("PITCHNET_IPC_DIR", previous->c_str());
+                else
+                    ::_putenv_s("PITCHNET_IPC_DIR", "");
+#else
+                if (previous.has_value())
+                    ::setenv("PITCHNET_IPC_DIR", previous->c_str(), 1);
+                else
+                    ::unsetenv("PITCHNET_IPC_DIR");
+#endif
+            }
+        } envGuard;
 #if JUCE_WINDOWS
         ::_putenv_s("PITCHNET_IPC_DIR", ghostDir.getFullPathName().toRawUTF8());
 #else
@@ -682,6 +706,31 @@ int main()
         CHECK(pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSiblingSnapshots(harmUuid).size() == 1);
         CHECK(pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSiblingSnapshots(leadUuid).size() == 1);
 
+        // No-op track property update does not bump revision; colour-only update preserves name and bumps bus revision by 1
+        const auto leadRevBeforeNoOp =
+            pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSnapshot(leadUuid)->revision;
+        leadProc->updateTrackProperties(leadProps);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(15);
+        CHECK(pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSnapshot(leadUuid)->revision ==
+              leadRevBeforeNoOp);
+        const auto busRevBeforeColour =
+            pitchnet::ghost::SharedNoteSummaryBus::getInstance().getRevision();
+        juce::AudioProcessor::TrackProperties colourOnly;
+        colourOnly.colourARGB = 0xFF5CE0A8u;
+        leadProc->updateTrackProperties(colourOnly);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(15);
+        const auto afterColourSnap =
+            pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSnapshot(leadUuid);
+        CHECK(afterColourSnap != nullptr);
+        CHECK(afterColourSnap->trackName == "Lead Vox");
+        CHECK(afterColourSnap->revision == busRevBeforeColour + 1);
+
+        // Headless setStateInformation round-trip republishes ghost summary automatically
+        juce::MemoryBlock savedLeadState;
+        leadProc->getStateInformation(savedLeadState);
+        leadProc->setStateInformation(savedLeadState.getData(), static_cast<int>(savedLeadState.getSize()));
+        CHECK(pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSnapshot(leadUuid) != nullptr);
+
         int leadPort = 0;
         int harmPort = 0;
         for (const auto& f : ghostDir.findChildFiles(juce::File::findFiles, false, "*.json"))
@@ -695,17 +744,15 @@ int main()
         }
         CHECK(leadPort > 0 && harmPort > 0);
 
-        // Open Harmony High editor, select Lead Vox as reference track, enable interval badges
+        // Open Harmony High editor with pre-configured settings to verify PluginEditor wiring
+        harmProc->setReferenceTrackSettings({leadUuid}, true);
         std::unique_ptr<juce::AudioProcessorEditor> harmEd(harmProc->createEditor());
         CHECK(harmEd != nullptr);
         auto* harmMain = dynamic_cast<MainComponent*>(harmProc->getMainComponent());
         CHECK(harmMain != nullptr);
-        harmMain->setReferenceTrackContext(
-            harmUuid,
-            &pitchnet::ghost::SharedNoteSummaryBus::getInstance(),
-            {leadUuid},
-            true);
-        harmProc->setReferenceTrackSettings({leadUuid}, true);
+        waitOnMessageThread([&]() {
+            return harmMain->getPianoRollComponent().getGhostNoteSnapshots().size() == 1;
+        }, 5000);
         CHECK(harmMain->getPianoRollComponent().getShowGhostIntervalBadges());
         CHECK(harmMain->getPianoRollComponent().getGhostNoteSnapshots().size() == 1);
         const auto initialLeadRev =
@@ -718,6 +765,7 @@ int main()
         std::uint64_t harmRevAfter = 0;
         std::atomic<bool> twoDone{false};
         std::atomic<bool> twoOk{false};
+        std::string twoErr;
         std::thread twoThread([&]() {
             httplib::Client leadCli("127.0.0.1", leadPort);
             httplib::Client harmCli("127.0.0.1", harmPort);
@@ -728,21 +776,27 @@ int main()
             auto hs = harmCli.Get("/state");
             if (ls == nullptr || hs == nullptr || ls->status != 200 || hs->status != 200)
             {
+                twoErr = "GET /state failed";
                 twoDone.store(true);
                 return;
             }
             const auto lsJson = parseJson(ls->body);
             const auto hsJson = parseJson(hs->body);
-            const auto* lRefs = lsJson.getProperty("reference_tracks", juce::var()).getArray();
-            const auto* hRefs = hsJson.getProperty("reference_tracks", juce::var()).getArray();
+            const auto lRefsVar = lsJson.getProperty("reference_tracks", juce::var());
+            const auto hRefsVar = hsJson.getProperty("reference_tracks", juce::var());
+            const auto* lRefs = lRefsVar.getArray();
+            const auto* hRefs = hRefsVar.getArray();
             if (lRefs == nullptr || hRefs == nullptr || lRefs->size() != 1 || hRefs->size() != 1)
             {
+                twoErr = "reference_tracks size mismatch: l=" + std::to_string(lRefs ? lRefs->size() : -1) +
+                         " h=" + std::to_string(hRefs ? hRefs->size() : -1);
                 twoDone.store(true);
                 return;
             }
             if (lRefs->getReference(0).getProperty("uuid", "").toString() != harmUuid ||
                 hRefs->getReference(0).getProperty("uuid", "").toString() != leadUuid)
             {
+                twoErr = "reference_tracks uuid mismatch";
                 twoDone.store(true);
                 return;
             }
@@ -751,11 +805,22 @@ int main()
             const auto hn = harmCli.Get("/notes");
             if (ln == nullptr || hn == nullptr || ln->status != 200 || hn->status != 200)
             {
+                twoErr = "GET /notes failed";
                 twoDone.store(true);
                 return;
             }
-            const auto leadId0 = static_cast<juce::int64>(parseJson(ln->body).getArray()->getReference(0).getProperty("id", 0));
-            const auto harmId0 = static_cast<juce::int64>(parseJson(hn->body).getArray()->getReference(0).getProperty("id", 0));
+            const auto lnVar = parseJson(ln->body);
+            const auto hnVar = parseJson(hn->body);
+            const auto* lnArr = lnVar.getArray();
+            const auto* hnArr = hnVar.getArray();
+            if (lnArr == nullptr || lnArr->isEmpty() || hnArr == nullptr || hnArr->isEmpty())
+            {
+                twoErr = "GET /notes empty";
+                twoDone.store(true);
+                return;
+            }
+            const auto leadId0 = static_cast<juce::int64>(lnArr->getReference(0).getProperty("id", 0));
+            const auto harmId0 = static_cast<juce::int64>(hnArr->getReference(0).getProperty("id", 0));
 
             auto he = harmCli.Post(
                 "/notes/edit",
@@ -767,6 +832,8 @@ int main()
                 "application/json");
             if (he == nullptr || le == nullptr || he->status != 200 || le->status != 200)
             {
+                twoErr = "POST /notes/edit failed: he=" + std::to_string(he ? he->status : -1) +
+                         " le=" + std::to_string(le ? le->status : -1);
                 twoDone.store(true);
                 return;
             }
@@ -775,23 +842,45 @@ int main()
             auto hs2 = harmCli.Get("/state");
             if (ls2 == nullptr || hs2 == nullptr || ls2->status != 200 || hs2->status != 200)
             {
+                twoErr = "second GET /state failed";
+                twoDone.store(true);
+                return;
+            }
+            const auto ls2Var = parseJson(ls2->body);
+            const auto hs2Var = parseJson(hs2->body);
+            const auto lRefs2Var = ls2Var.getProperty("reference_tracks", juce::var());
+            const auto hRefs2Var = hs2Var.getProperty("reference_tracks", juce::var());
+            const auto* lRefs2 = lRefs2Var.getArray();
+            const auto* hRefs2 = hRefs2Var.getArray();
+            if (lRefs2 == nullptr || lRefs2->isEmpty() || hRefs2 == nullptr || hRefs2->isEmpty())
+            {
+                twoErr = "second reference_tracks empty";
                 twoDone.store(true);
                 return;
             }
             harmRevAfter = static_cast<std::uint64_t>(
-                static_cast<juce::int64>(parseJson(ls2->body).getProperty("reference_tracks", juce::var()).getArray()->getReference(0).getProperty("revision", 0)));
+                static_cast<juce::int64>(lRefs2->getReference(0).getProperty("revision", 0)));
             leadRevAfter = static_cast<std::uint64_t>(
-                static_cast<juce::int64>(parseJson(hs2->body).getProperty("reference_tracks", juce::var()).getArray()->getReference(0).getProperty("revision", 0)));
+                static_cast<juce::int64>(hRefs2->getReference(0).getProperty("revision", 0)));
 
+            if (!(harmRevAfter > 0 && leadRevAfter > initialLeadRev))
+                twoErr = "rev check failed: harmRevAfter=" + std::to_string(harmRevAfter) +
+                         " leadRevAfter=" + std::to_string(leadRevAfter) +
+                         " initialLeadRev=" + std::to_string(initialLeadRev);
             twoOk.store(harmRevAfter > 0 && leadRevAfter > initialLeadRev);
             twoDone.store(true);
         });
         waitOnMessageThread([&]() { return twoDone.load(); }, 10000);
         twoThread.join();
+        if (!twoOk.load())
+            std::cerr << "twoThread detail: " << twoErr << "\n";
         CHECK(twoOk.load());
 
         // Harmony High's PianoRoll ghost snapshot updates live with Lead Vox's +2st shift
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
+        waitOnMessageThread([&]() {
+            const auto snaps = harmMain->getPianoRollComponent().getGhostNoteSnapshots();
+            return snaps.size() == 1 && snaps[0]->revision == leadRevAfter;
+        }, 5000);
         const auto updatedGhosts = harmMain->getPianoRollComponent().getGhostNoteSnapshots();
         CHECK(updatedGhosts.size() == 1);
         CHECK(updatedGhosts[0]->revision == leadRevAfter);
@@ -799,14 +888,21 @@ int main()
 
         // Undo on Lead Vox publishes reverted note pitch live back to Harmony High
         leadProc->getUndoManager()->undo();
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
+        waitOnMessageThread([&]() {
+            const auto snaps = harmMain->getPianoRollComponent().getGhostNoteSnapshots();
+            return snaps.size() == 1 &&
+                   std::abs(snaps[0]->notes[0].adjustedMidi - initialLeadMidi) < 0.05f;
+        }, 5000);
         const auto undoneGhosts = harmMain->getPianoRollComponent().getGhostNoteSnapshots();
         CHECK(undoneGhosts.size() == 1);
         CHECK(std::abs(undoneGhosts[0]->notes[0].adjustedMidi - initialLeadMidi) < 0.05f);
 
         // Destroying Lead Vox removes it from SharedNoteSummaryBus and Harmony High's overlay immediately
         leadProc.reset();
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
+        waitOnMessageThread([&]() {
+            return pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSiblingSnapshots(harmUuid).empty() &&
+                   harmMain->getPianoRollComponent().getGhostNoteSnapshots().empty();
+        }, 5000);
         CHECK(pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSiblingSnapshots(harmUuid).empty());
         CHECK(harmMain->getPianoRollComponent().getGhostNoteSnapshots().empty());
 
