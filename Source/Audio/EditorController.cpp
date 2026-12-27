@@ -237,6 +237,11 @@ EditorController::~EditorController()
 
 void EditorController::setProject(std::unique_ptr<Project> newProject)
 {
+  if (incrementalSynth)
+  {
+    incrementalSynth->cancel();
+    incrementalSynth->setProject(nullptr);
+  }
   project = std::move(newProject);
 }
 

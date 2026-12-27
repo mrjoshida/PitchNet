@@ -1801,13 +1801,17 @@ void MultiRegionCaptureManager::clearAllRegions()
         contentRevision.fetch_add(1, std::memory_order_release);
     }
     std::lock_guard<std::mutex> pubLock(publishMutex);
-    publishedSnapshotEpoch = std::max(publishedSnapshotEpoch, nextEpoch);
-    if (currentSnapshot)
-        retiredSnapshots.push_back(std::move(currentSnapshot));
-    runtimeControl->activePlaybackPtr.store(nullptr, std::memory_order_seq_cst);
-    if (runtimeControl->playbackInFlight.load(std::memory_order_seq_cst) == 0)
-        retiredSnapshots.clear();
-    retiredSnapshotCount.store(retiredSnapshots.size(), std::memory_order_release);
+    if (snapshotEpoch.load(std::memory_order_acquire) == nextEpoch &&
+        publishedSnapshotEpoch <= nextEpoch)
+    {
+        publishedSnapshotEpoch = nextEpoch;
+        if (currentSnapshot)
+            retiredSnapshots.push_back(std::move(currentSnapshot));
+        runtimeControl->activePlaybackPtr.store(nullptr, std::memory_order_seq_cst);
+        if (runtimeControl->playbackInFlight.load(std::memory_order_seq_cst) == 0)
+            retiredSnapshots.clear();
+        retiredSnapshotCount.store(retiredSnapshots.size(), std::memory_order_release);
+    }
 }
 
 bool MultiRegionCaptureManager::serializeRegions(juce::OutputStream& out) const
@@ -1976,84 +1980,90 @@ bool MultiRegionCaptureManager::deserializeRegions(juce::InputStream& in)
     std::uint64_t nextEpoch = 0;
     {
         std::lock_guard<std::mutex> ctrlLock(controlMutex);
-        std::lock_guard<std::mutex> lock(regionsMutex);
-        if (!parsed.empty() && !prepared)
         {
-            captureSampleRate = streamSampleRate;
-            captureSampleRateAtomic.store(streamSampleRate, std::memory_order_release);
-            maxTotalCapturedSamples.store(streamMaxTotal, std::memory_order_release);
-        }
-        else if (!parsed.empty() && prepared && isValidSampleRate(captureSampleRate) &&
-                 !juce::approximatelyEqual(streamSampleRate, captureSampleRate))
-        {
-            const std::int64_t hostBudget = maxTotalCapturedSamples.load(std::memory_order_acquire);
-            const std::int64_t conversionBudget =
-                hostBudget > 0
-                    ? std::min<std::int64_t>(kMaxBufferSamples,
-                                             hostBudget + static_cast<std::int64_t>(parsed.size()))
-                    : 0;
-            std::map<std::int64_t, CaptureRegion> resampled;
-            std::int64_t prevHostEnd = 0;
-            std::int64_t totalHostSamples = 0;
-            for (auto& [key, src] : parsed)
+            std::lock_guard<std::mutex> lock(regionsMutex);
+            if (!parsed.empty() && !prepared)
             {
-                juce::ignoreUnused(key);
-                const auto span = computeMonotonicResampledSpan(
-                    src.startSeconds(), src.endSeconds(), captureSampleRate, prevHostEnd);
-                if (span.numSamples <= 0 || span.numSamples > kMaxBufferSamples)
-                    return false;
-                if (conversionBudget > 0 && totalHostSamples + span.numSamples > conversionBudget)
-                    return false;
-                CaptureRegion dst;
-                dst.sampleRate = captureSampleRate;
-                dst.rawAudio = AudioResampler::resample(
-                    src.rawAudio, src.sampleRate, captureSampleRate, static_cast<int>(span.numSamples));
-                dst.validSamples = dst.rawAudio.getNumSamples();
-                if (dst.validSamples <= 0)
-                    continue;
-                if (conversionBudget > 0 && totalHostSamples + dst.validSamples > conversionBudget)
-                    return false;
-                dst.startSample = span.startSample;
-                const auto maxHostTimeline = maxTimelineSamplesForRate(captureSampleRate);
-                if (maxHostTimeline > 0 &&
-                    (dst.startSample >= maxHostTimeline ||
-                     dst.validSamples > maxHostTimeline - dst.startSample))
-                {
-                    return false;
-                }
-                if (src.hasProcessedAudio())
-                {
-                    dst.processedAudio = AudioResampler::resample(
-                        src.processedAudio, src.sampleRate, captureSampleRate,
-                        static_cast<int>(dst.validSamples));
-                }
-                dst.dirty = src.dirty;
-                dst.generation = src.generation;
-                prevHostEnd = dst.startSample + dst.validSamples;
-                totalHostSamples += dst.validSamples;
-                resampled[dst.startSample] = std::move(dst);
+                captureSampleRate = streamSampleRate;
+                captureSampleRateAtomic.store(streamSampleRate, std::memory_order_release);
+                maxTotalCapturedSamples.store(streamMaxTotal, std::memory_order_release);
             }
-            parsed = std::move(resampled);
+            else if (!parsed.empty() && prepared && isValidSampleRate(captureSampleRate) &&
+                     !juce::approximatelyEqual(streamSampleRate, captureSampleRate))
+            {
+                const std::int64_t hostBudget = maxTotalCapturedSamples.load(std::memory_order_acquire);
+                const std::int64_t conversionBudget =
+                    hostBudget > 0
+                        ? std::min<std::int64_t>(kMaxBufferSamples,
+                                                 hostBudget + static_cast<std::int64_t>(parsed.size()))
+                        : 0;
+                std::map<std::int64_t, CaptureRegion> resampled;
+                std::int64_t prevHostEnd = 0;
+                std::int64_t totalHostSamples = 0;
+                for (auto& [key, src] : parsed)
+                {
+                    juce::ignoreUnused(key);
+                    const auto span = computeMonotonicResampledSpan(
+                        src.startSeconds(), src.endSeconds(), captureSampleRate, prevHostEnd);
+                    if (span.numSamples <= 0 || span.numSamples > kMaxBufferSamples)
+                        return false;
+                    if (conversionBudget > 0 && totalHostSamples + span.numSamples > conversionBudget)
+                        return false;
+                    CaptureRegion dst;
+                    dst.sampleRate = captureSampleRate;
+                    dst.rawAudio = AudioResampler::resample(
+                        src.rawAudio, src.sampleRate, captureSampleRate, static_cast<int>(span.numSamples));
+                    dst.validSamples = dst.rawAudio.getNumSamples();
+                    if (dst.validSamples <= 0)
+                        continue;
+                    if (conversionBudget > 0 && totalHostSamples + dst.validSamples > conversionBudget)
+                        return false;
+                    dst.startSample = span.startSample;
+                    const auto maxHostTimeline = maxTimelineSamplesForRate(captureSampleRate);
+                    if (maxHostTimeline > 0 &&
+                        (dst.startSample >= maxHostTimeline ||
+                         dst.validSamples > maxHostTimeline - dst.startSample))
+                    {
+                        return false;
+                    }
+                    if (src.hasProcessedAudio())
+                    {
+                        dst.processedAudio = AudioResampler::resample(
+                            src.processedAudio, src.sampleRate, captureSampleRate,
+                            static_cast<int>(dst.validSamples));
+                    }
+                    dst.dirty = src.dirty;
+                    dst.generation = src.generation;
+                    prevHostEnd = dst.startSample + dst.validSamples;
+                    totalHostSamples += dst.validSamples;
+                    resampled[dst.startSample] = std::move(dst);
+                }
+                parsed = std::move(resampled);
+            }
+            transitionControlToIdleNextGen();
+            runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
+            runtimeControl->targetRangeActive.store(false, std::memory_order_release);
+            drainFifoLocked(nullptr, /*discardAll=*/true, 0);
+            regions = std::move(parsed);
+            nextRegionGeneration = std::max(nextRegionGeneration, maxGen);
+            nextEpoch = snapshotEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+            updateAtomicMetricsLocked();
+            contentRevision.fetch_add(1, std::memory_order_release);
         }
-        transitionControlToIdleNextGen();
-        runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
-        runtimeControl->targetRangeActive.store(false, std::memory_order_release);
-        drainFifoLocked(nullptr, /*discardAll=*/true, 0);
-        regions = std::move(parsed);
-        nextRegionGeneration = std::max(nextRegionGeneration, maxGen);
-        nextEpoch = snapshotEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
-        updateAtomicMetricsLocked();
-        contentRevision.fetch_add(1, std::memory_order_release);
-    }
-    {
-        std::lock_guard<std::mutex> pubLock(publishMutex);
-        publishedSnapshotEpoch = std::max(publishedSnapshotEpoch, nextEpoch);
-        if (currentSnapshot)
-            retiredSnapshots.push_back(std::move(currentSnapshot));
-        runtimeControl->activePlaybackPtr.store(nullptr, std::memory_order_seq_cst);
-        if (runtimeControl->playbackInFlight.load(std::memory_order_seq_cst) == 0)
-            retiredSnapshots.clear();
-        retiredSnapshotCount.store(retiredSnapshots.size(), std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> pubLock(publishMutex);
+            if (snapshotEpoch.load(std::memory_order_acquire) == nextEpoch &&
+                publishedSnapshotEpoch <= nextEpoch)
+            {
+                publishedSnapshotEpoch = nextEpoch;
+                if (currentSnapshot)
+                    retiredSnapshots.push_back(std::move(currentSnapshot));
+                runtimeControl->activePlaybackPtr.store(nullptr, std::memory_order_seq_cst);
+                if (runtimeControl->playbackInFlight.load(std::memory_order_seq_cst) == 0)
+                    retiredSnapshots.clear();
+                retiredSnapshotCount.store(retiredSnapshots.size(), std::memory_order_release);
+            }
+        }
     }
     return true;
 }

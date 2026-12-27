@@ -217,6 +217,7 @@ double ProcessorIpcBridge::getTimelineOffsetSeconds() const
 
 bool ProcessorIpcBridge::isInteractiveDragActive() const
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
     return processor.mainComponent != nullptr &&
            processor.mainComponent->isInteractiveDragActive();
 }

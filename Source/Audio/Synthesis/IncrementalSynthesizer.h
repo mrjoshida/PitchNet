@@ -8,6 +8,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -68,6 +69,7 @@ private:
   SynthesisEngineType synthesisEngine = SynthesisEngineType::Vocoder;
   PsolaSynthesizer psola;
 
+  mutable std::mutex cancelFlagMutex;
   std::shared_ptr<std::atomic<bool>> cancelFlag;
   std::atomic<uint64_t> jobId{0};
   std::atomic<bool> isBusy{false};

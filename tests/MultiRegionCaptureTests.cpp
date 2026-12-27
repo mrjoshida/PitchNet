@@ -1136,6 +1136,53 @@ void round13ConcurrencyAndPrepareFinalizeSafety()
     }
 }
 
+void round14PublishEpochAndClearDeserializeRace()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    CHECK(mgr.prepare(8000.0, 1, 64, 10));
+    juce::MemoryBlock archive;
+    {
+        mgr.armCapture();
+        mgr.processCaptureBlock(makeConstantBlock(1, 128, 0.2f), true, 0);
+        mgr.processCaptureBlock(makeConstantBlock(1, 64, 0.0f), false);
+        CHECK(mgr.finalizeCapture());
+        mgr.drainCapturedChunks(nullptr);
+        juce::MemoryOutputStream out(archive, false);
+        CHECK(mgr.serializeRegions(out));
+    }
+
+    std::atomic<bool> stop{false};
+    std::thread publisher([&]() {
+        while (!stop.load(std::memory_order_acquire))
+            mgr.publishPlaybackSnapshot(8000.0);
+    });
+    std::thread mutator([&]() {
+        int iter = 0;
+        while (!stop.load(std::memory_order_acquire))
+        {
+            if ((++iter % 2) == 0)
+            {
+                mgr.clearAllRegions();
+            }
+            else
+            {
+                juce::MemoryInputStream in(archive.getData(), archive.getSize(), false);
+                CHECK(mgr.deserializeRegions(in));
+            }
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    stop.store(true, std::memory_order_release);
+    publisher.join();
+    mutator.join();
+
+    juce::MemoryInputStream finalIn(archive.getData(), archive.getSize(), false);
+    CHECK(mgr.deserializeRegions(finalIn));
+    mgr.publishPlaybackSnapshot(8000.0);
+    CHECK(mgr.getRegionCount() == 1);
+    CHECK(mgr.hasPlaybackSnapshot());
+}
+
 } // namespace
 
 int main()
@@ -1163,6 +1210,7 @@ int main()
     round8PrepareRaceGenZeroAndMaxRegionCap();
     round12ArmFailureCleanupAndGrowthCap();
     round13ConcurrencyAndPrepareFinalizeSafety();
+    round14PublishEpochAndClearDeserializeRace();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

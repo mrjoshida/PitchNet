@@ -1619,6 +1619,33 @@ int main()
                 r12Proc->setStateInformation(dupPntk.getData(),
                                              static_cast<int>(dupPntk.getSize()));
                 CHECK(!r12Proc->isCaptureArmed());
+
+                // Round 14: off-thread empty PNPS while capture is armed disarms and clears region_count == 0.
+                CHECK(r12Proc->startCaptureRange(0, 48000));
+                CHECK(r12Proc->isCaptureArmed());
+                std::atomic<bool> offEmptyDone{false};
+                std::thread offEmptyThread([&]() {
+                    r12Proc->setStateInformation(emptyState.getData(),
+                                                 static_cast<int>(emptyState.getSize()));
+                    offEmptyDone.store(true);
+                });
+                waitOnMessageThread([&]() { return offEmptyDone.load(); }, 5000);
+                offEmptyThread.join();
+                CHECK(!r12Proc->isCaptureArmed());
+                int offEmptyRegions = -1;
+                std::atomic<bool> offCheckDone{false};
+                std::thread offCheckThread([&]() {
+                    httplib::Client cli("127.0.0.1", r12Port);
+                    cli.set_connection_timeout(5, 0);
+                    cli.set_read_timeout(5, 0);
+                    auto st = cli.Get("/state");
+                    if (st && st->status == 200)
+                        offEmptyRegions = static_cast<int>(parseJson(st->body).getProperty("region_count", -1));
+                    offCheckDone.store(true);
+                });
+                waitOnMessageThread([&]() { return offCheckDone.load(); }, 5000);
+                offCheckThread.join();
+                CHECK(offEmptyRegions == 0);
             }
             r12Proc.reset();
         }

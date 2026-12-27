@@ -3041,28 +3041,38 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
             view->setStatusMessage(message);
         });
       },
-      [this, controller, safeMain, renderActiveAraRegion, renderRegionKey,
-       renderRegionRevision, renderModification,
+      [gate = lifetimeGate, controller, safeMain, renderActiveAraRegion,
+       renderRegionKey, renderRegionRevision, renderModification,
        renderStartSampleInModification, renderRegionStartSeconds,
        renderRegionEndSeconds, renderChangedSampleRanges, target,
        renderRestoreGen](bool success) {
+        if (!gate || !gate->alive.load(std::memory_order_acquire))
+          return;
+        std::unique_lock<std::mutex> execLock(gate->execMutex);
+        if (!gate->alive.load(std::memory_order_acquire) ||
+            gate->owner == nullptr)
+          return;
+        auto *self = gate->owner;
+        auto *renderedProject = controller != nullptr ? controller->getProject()
+                                                     : nullptr;
+
         if (renderActiveAraRegion) {
-          const juce::ScopedLock psl(processorStateLock);
-          const auto current = araRegions.find(renderRegionKey);
-          if (current == araRegions.end() ||
-              current->second.revision != renderRegionRevision) {
+          const juce::ScopedLock psl(self->processorStateLock);
+          const auto current = self->araRegions.find(renderRegionKey);
+          if (current == self->araRegions.end() ||
+              current->second.revision != renderRegionRevision ||
+              self->stateRestoreGeneration.load(std::memory_order_acquire) !=
+                  renderRestoreGen) {
             if (target != nullptr) {
-              if (auto it = modificationRenders.find(renderRegionKey);
-                  it != modificationRenders.end())
+              if (auto it = self->modificationRenders.find(renderRegionKey);
+                  it != self->modificationRenders.end())
                 it->second.pending.store(false);
             } else {
-              regionCanvasRenderPendingRerun.store(false);
+              self->regionCanvasRenderPendingRerun.store(false);
             }
             return; // The host split/replaced this project's note and audio data.
           }
         }
-        auto *renderedProject = controller != nullptr ? controller->getProject()
-                                                     : nullptr;
 
         if (success && renderedProject) {
 #if JucePlugin_Enable_ARA
@@ -3079,63 +3089,79 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
 
             juce::MemoryBlock projectArchive;
             bool haveProjectArchive = false;
+            bool shouldPublishAudio = false;
+            double processedRate = 0.0;
+            juce::AudioBuffer<float> processedSlice;
             {
-              const juce::ScopedLock psl(processorStateLock);
+              const juce::ScopedLock psl(self->processorStateLock);
+              const auto current = self->araRegions.find(renderRegionKey);
+              if (current == self->araRegions.end() ||
+                  current->second.revision != renderRegionRevision ||
+                  self->stateRestoreGeneration.load(std::memory_order_acquire) !=
+                      renderRestoreGen) {
+                return;
+              }
               auto *mmRender = juce::MessageManager::getInstanceWithoutCreating();
               const bool onMsgThreadRender =
                   mmRender != nullptr && mmRender->isThisTheMessageThread();
               Project *persistentProject = nullptr;
-              if (onMsgThreadRender && renderRegionKey == activeRegionKey &&
-                  canvasShowsActiveAraRegion && mainComponent != nullptr)
-                persistentProject = mainComponent->getProject();
+              if (onMsgThreadRender && renderRegionKey == self->activeRegionKey &&
+                  self->canvasShowsActiveAraRegion &&
+                  self->mainComponent != nullptr)
+                persistentProject = self->mainComponent->getProject();
               if (persistentProject == nullptr)
-                persistentProject = araRegions[renderRegionKey].project.get();
+                persistentProject = current->second.project.get();
 
               if (persistentProject != nullptr)
                 mergeRenderedState(*persistentProject, *renderedProject);
               else
-                araRegions[renderRegionKey].project =
+                current->second.project =
                     std::make_unique<Project>(*renderedProject);
-              araRegions[renderRegionKey].lastEditEpoch = nextAraEditEpoch();
-              refreshAtomicHasCachedProject();
-              if (renderRegionKey == activeRegionKey) {
+              current->second.lastEditEpoch = self->nextAraEditEpoch();
+              self->refreshAtomicHasCachedProject();
+              if (renderRegionKey == self->activeRegionKey) {
                 const Project &snapshotSource =
                     persistentProject != nullptr ? *persistentProject
                                                  : *renderedProject;
-                araAnalysisProjectSnapshot =
+                self->araAnalysisProjectSnapshot =
                     std::make_unique<Project>(snapshotSource);
-                updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
-                invalidateAraAnalysisProjectJson();
-                publishPersistentProjectSnapshot(snapshotSource);
+                self->updateHeadlessAudioSnapshot(
+                    self->araAnalysisProjectSnapshot.get());
+                self->invalidateAraAnalysisProjectJson();
+                self->publishPersistentProjectSnapshot(snapshotSource);
               }
               if (renderModification != nullptr)
-                haveProjectArchive =
-                    serializeAraRegionProject(renderRegionKey, projectArchive);
+                haveProjectArchive = self->serializeAraRegionProject(
+                    renderRegionKey, projectArchive);
+
+              const auto polyphonicPlayback =
+                  renderedProject->isPolyphonic()
+                      ? renderedProject->getPolyphonicPlayback()
+                      : nullptr;
+              const auto &publishedAudio =
+                  polyphonicPlayback ? *polyphonicPlayback : audioData.waveform;
+              if (renderModification != nullptr &&
+                  projectHasRegionEdits(*renderedProject) &&
+                  publishedAudio.getNumSamples() > 0) {
+                processedRate =
+                    audioData.sampleRate > 0
+                        ? static_cast<double>(audioData.sampleRate)
+                        : self->getHostSampleRate();
+                processedSlice.makeCopyOf(publishedAudio);
+                shouldPublishAudio = true;
+              }
             }
+
+            execLock.unlock();
 
             if (renderModification != nullptr && haveProjectArchive)
               renderModification->setProjectArchive(
                   projectArchive.getData(), projectArchive.getSize());
 
-            // A polyphonic take publishes its (stereo) render.
-            const auto polyphonicPlayback =
-                renderedProject->isPolyphonic()
-                    ? renderedProject->getPolyphonicPlayback()
-                    : nullptr;
-            const auto &publishedAudio =
-                polyphonicPlayback ? *polyphonicPlayback : audioData.waveform;
-            if (renderModification != nullptr &&
-                projectHasRegionEdits(*renderedProject) &&
-                publishedAudio.getNumSamples() > 0) {
-              const double processedRate =
-                  audioData.sampleRate > 0
-                      ? static_cast<double>(audioData.sampleRate)
-                      : getHostSampleRate();
+            if (shouldPublishAudio) {
               // The project is stored in modification time and spans the
               // whole modification, so publish it whole. Each region maps its
               // own span out of it via getStartInAudioModificationSamples().
-              juce::AudioBuffer<float> processedSlice;
-              processedSlice.makeCopyOf(publishedAudio);
               if (!renderChangedSampleRanges.empty()) {
                 juce::AudioBuffer<float> previousProcessed;
                 double previousRate = 0.0;
@@ -3179,30 +3205,42 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
           } else
 #endif
           {
-            const juce::ScopedLock psl(processorStateLock);
-            if (stateRestoreGeneration.load(std::memory_order_acquire) !=
+            const juce::ScopedLock psl(self->processorStateLock);
+            if (self->stateRestoreGeneration.load(std::memory_order_acquire) !=
                 renderRestoreGen)
               return;
             renderedProject->getAudioData().timelineOffsetSeconds =
-                araAnalysisTimelineOffsetSeconds.load(
+                self->araAnalysisTimelineOffsetSeconds.load(
                     std::memory_order_acquire);
-            araAnalysisProjectSnapshot =
+            self->araAnalysisProjectSnapshot =
                 std::make_unique<Project>(*renderedProject);
-            updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
-            invalidateAraAnalysisProjectJson();
-            araAnalysisReady.store(true, std::memory_order_release);
-            publishPersistentProjectSnapshot(*renderedProject);
+            self->updateHeadlessAudioSnapshot(
+                self->araAnalysisProjectSnapshot.get());
+            self->invalidateAraAnalysisProjectJson();
+            self->araAnalysisReady.store(true, std::memory_order_release);
+            self->publishPersistentProjectSnapshot(*renderedProject);
           }
         }
 
         if (target != nullptr) {
-          const juce::ScopedLock psl(processorStateLock);
-          if (auto it = araRegions.find(renderRegionKey); it != araRegions.end())
-            ++it->second.revision;
+          if (!execLock.owns_lock()) {
+            execLock.lock();
+            if (!gate->alive.load(std::memory_order_acquire) ||
+                gate->owner == nullptr)
+              return;
+            self = gate->owner;
+          }
+          const juce::ScopedLock psl(self->processorStateLock);
+          if (self->stateRestoreGeneration.load(std::memory_order_acquire) ==
+              renderRestoreGen) {
+            if (auto it = self->araRegions.find(renderRegionKey);
+                it != self->araRegions.end())
+              ++it->second.revision;
+          }
           return;
         }
         juce::MessageManager::callAsync(
-            [gate = lifetimeGate, renderSafeMain = safeMain, success,
+            [gate, renderSafeMain = safeMain, success,
              renderActiveAraRegion, renderRegionStartSeconds,
              renderRestoreGen]() {
               juce::ignoreUnused(renderRegionStartSeconds);
@@ -3633,9 +3671,14 @@ bool PitchNetAudioProcessor::restoreProjectJsonToProcessorState(
            restoredProject->isPolyphonic()),
       std::memory_order_release);
 
-  if (!araAnalysisController)
-    araAnalysisController = makeAnalysisController();
-  araAnalysisController->setProject(std::move(restoredProject));
+  auto *mmJsonRestore = juce::MessageManager::getInstanceWithoutCreating();
+  const bool onMsgThreadJsonRestore =
+      mmJsonRestore != nullptr && mmJsonRestore->isThisTheMessageThread();
+  if (onMsgThreadJsonRestore) {
+    if (!araAnalysisController)
+      araAnalysisController = makeAnalysisController();
+    araAnalysisController->setProject(std::move(restoredProject));
+  }
   if (araAnalysisProjectSnapshot)
     publishPersistentProjectSnapshot(*araAnalysisProjectSnapshot);
   startCapturePolyphonicRestore();
@@ -3668,20 +3711,23 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
     cachedPitchOffset = restoredProject->getGlobalPitchOffset();
     cachedFormantShift = restoredProject->getFormantShift();
 
-    if (!araAnalysisController)
-      araAnalysisController = makeAnalysisController();
-    araAnalysisController->setProject(
-        std::make_unique<Project>(*restoredProject));
-    publishPersistentProjectSnapshot(*restoredProject);
-
     auto *mm = juce::MessageManager::getInstanceWithoutCreating();
     const bool onMsgThread = mm != nullptr && mm->isThisTheMessageThread();
+    if (onMsgThread) {
+      if (!araAnalysisController)
+        araAnalysisController = makeAnalysisController();
+      araAnalysisController->setProject(
+          std::make_unique<Project>(*restoredProject));
+    }
+    publishPersistentProjectSnapshot(*restoredProject);
+
     if (onMsgThread && mainComponent) {
       mainComponent->restoreProjectSnapshot(*restoredProject);
       mainComponent->bindRealtimeProcessor(realtimeProcessor);
     } else if (!hasEditorOpenAtomic()) {
       bindRealtimeProcessorHeadless();
-    } else if (hasEditorOpenAtomic() && mm != nullptr) {
+    }
+    if (!onMsgThread && mm != nullptr) {
       const auto restoreGen =
           stateRestoreGeneration.load(std::memory_order_acquire);
       juce::MessageManager::callAsync([gate = lifetimeGate, restoreGen]() {
@@ -3696,6 +3742,12 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
             restoreGen)
           return;
         const juce::ScopedLock psl(self->processorStateLock);
+        if (!self->araAnalysisController)
+          self->araAnalysisController = makeAnalysisController();
+        self->araAnalysisController->setProject(
+            self->araAnalysisProjectSnapshot
+                ? std::make_unique<Project>(*self->araAnalysisProjectSnapshot)
+                : nullptr);
         if (self->mainComponent && self->araAnalysisProjectSnapshot) {
           self->mainComponent->restoreProjectSnapshot(
               *self->araAnalysisProjectSnapshot);
@@ -3742,7 +3794,8 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
     mainComponent->bindRealtimeProcessor(realtimeProcessor);
   } else if (!hasEditorOpenAtomic() && araAnalysisProjectSnapshot) {
     bindRealtimeProcessorHeadless();
-  } else if (!onMsgThreadJson && hasEditorOpenAtomic() && mmJson != nullptr) {
+  }
+  if (!onMsgThreadJson && mmJson != nullptr) {
     const auto restoreGen =
         stateRestoreGeneration.load(std::memory_order_acquire);
     juce::MessageManager::callAsync(
@@ -3758,6 +3811,8 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
           restoreGen)
         return;
       const juce::ScopedLock psl(self->processorStateLock);
+      if (!self->araAnalysisController)
+        self->araAnalysisController = makeAnalysisController();
       if (self->mainComponent &&
           self->mainComponent->restoreProjectJson(projectJson)) {
         self->pendingStateJson.clear();
@@ -3766,6 +3821,8 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
           self->cachedPitchOffset = project->getGlobalPitchOffset();
           self->cachedFormantShift = project->getFormantShift();
           self->araAnalysisProjectSnapshot = std::make_unique<Project>(*project);
+          self->araAnalysisController->setProject(
+              std::make_unique<Project>(*project));
           self->updateHeadlessAudioSnapshot(
               self->araAnalysisProjectSnapshot.get());
           self->invalidateAraAnalysisProjectJson();
@@ -3773,8 +3830,13 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
           self->startCapturePolyphonicRestore();
         }
         self->mainComponent->bindRealtimeProcessor(self->realtimeProcessor);
-      } else if (!self->mainComponent && self->araAnalysisProjectSnapshot) {
-        self->bindRealtimeProcessorHeadless();
+      } else {
+        self->araAnalysisController->setProject(
+            self->araAnalysisProjectSnapshot
+                ? std::make_unique<Project>(*self->araAnalysisProjectSnapshot)
+                : nullptr);
+        if (!self->mainComponent && self->araAnalysisProjectSnapshot)
+          self->bindRealtimeProcessorHeadless();
       }
     });
   }
@@ -4092,6 +4154,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
       cachedPluginStateBlock.reset();
     }
 
+    const bool wasArmedBeforeClear = isCaptureArmed();
     if (holdCaptureControlLock) {
       const juce::ScopedLock cl(captureControlLock);
       stopCaptureLocked();
@@ -4116,7 +4179,35 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
     }
     if (araAnalysisController) {
       araAnalysisController->requestCancelLoading();
+      if (auto *s = araAnalysisController->getIncrementalSynth())
+        s->cancel();
+    }
+    if (regionCanvasController) {
+      regionCanvasController->requestCancelLoading();
+      if (auto *s = regionCanvasController->getIncrementalSynth())
+        s->cancel();
+    }
+    for (auto &[modKey, modRender] : modificationRenders) {
+      juce::ignoreUnused(modKey);
+      if (modRender.controller) {
+        modRender.controller->requestCancelLoading();
+        if (auto *s = modRender.controller->getIncrementalSynth())
+          s->cancel();
+      }
+    }
+    auto *mmClear = juce::MessageManager::getInstanceWithoutCreating();
+    const bool onMsgThreadClear =
+        mmClear != nullptr && mmClear->isThisTheMessageThread();
+    if (onMsgThreadClear && araAnalysisController)
       araAnalysisController->setProject(nullptr);
+    if (wasArmedBeforeClear) {
+      if (onMsgThreadClear) {
+        disarmCaptureUi();
+      } else {
+        pendingDisarmUi.store(true, std::memory_order_release);
+        if (mmClear != nullptr)
+          captureTakeLauncher.triggerAsyncUpdate();
+      }
     }
     if (multiRegionCapture)
       multiRegionCapture->clearAllRegions();
@@ -4175,6 +4266,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
           }
         }
 
+        bool restoredProjectInState = false;
         const auto projectBytes = in.readInt64();
         CAPTURE_DIAG("setStateInformation: projectBytes=" +
                      juce::String(projectBytes) +
@@ -4185,9 +4277,53 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
             projectBytes <= in.getNumBytesRemaining()) {
           juce::MemoryBlock projectArchive(static_cast<size_t>(projectBytes));
           if (in.read(projectArchive.getData(), static_cast<int>(projectBytes)) ==
-              projectBytes)
-            restorePersistentProjectState(projectArchive.getData(),
-                                          projectArchive.getSize());
+              projectBytes) {
+            restoredProjectInState = restorePersistentProjectState(
+                projectArchive.getData(), projectArchive.getSize());
+          }
+        }
+        if (!restoredProjectInState) {
+          auto *mmEmpty = juce::MessageManager::getInstanceWithoutCreating();
+          const bool onMsgThreadEmpty =
+              mmEmpty != nullptr && mmEmpty->isThisTheMessageThread();
+          if (onMsgThreadEmpty) {
+            if (mainComponent != nullptr) {
+              auto displaced = mainComponent->exchangeProject(nullptr);
+              juce::ignoreUnused(displaced);
+            }
+            realtimeProcessor.setProject(nullptr);
+            refreshAtomicHasCachedProject();
+          } else {
+            if (!hasEditorOpenAtomic())
+              realtimeProcessor.setProject(nullptr);
+            if (mmEmpty != nullptr) {
+              const auto restoreGen =
+                  stateRestoreGeneration.load(std::memory_order_acquire);
+              juce::MessageManager::callAsync(
+                  [gate = lifetimeGate, restoreGen]() {
+                    if (!gate || !gate->alive.load(std::memory_order_acquire))
+                      return;
+                    std::lock_guard<std::mutex> execLock(gate->execMutex);
+                    if (!gate->alive.load(std::memory_order_acquire) ||
+                        gate->owner == nullptr)
+                      return;
+                    auto *self = gate->owner;
+                    if (self->stateRestoreGeneration.load(
+                            std::memory_order_acquire) != restoreGen)
+                      return;
+                    const juce::ScopedLock psl(self->processorStateLock);
+                    if (self->araAnalysisController)
+                      self->araAnalysisController->setProject(nullptr);
+                    if (self->mainComponent != nullptr) {
+                      auto displaced =
+                          self->mainComponent->exchangeProject(nullptr);
+                      juce::ignoreUnused(displaced);
+                    }
+                    self->realtimeProcessor.setProject(nullptr);
+                    self->refreshAtomicHasCachedProject();
+                  });
+            }
+          }
         }
 
         // Optional trailers: pending capture take and/or sparse multi-region
@@ -4300,11 +4436,12 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
         project = mainComponent->getProject();
       if (project == nullptr)
         project = araAnalysisProjectSnapshot.get();
-      if (project == nullptr && araAnalysisController != nullptr)
+      if (project == nullptr && onMsgThread && araAnalysisController != nullptr)
         project = araAnalysisController->getProject();
       return project;
     };
 
+    bool restoredJsonProject = false;
     // Check if this is a versioned envelope or legacy project JSON
     if (parsed.hasProperty("pluginStateVersion")) {
       // New versioned format
@@ -4325,6 +4462,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
         auto projectJson = juce::JSON::toString(projectState, false);
         if (restorePersistentProjectState(projectJson.toRawUTF8(),
                                           projectJson.getNumBytesAsUTF8())) {
+          restoredJsonProject = true;
           // Sync project values to cached state
           if (const auto *project = resolveRestoredProject()) {
             cachedPitchOffset = project->getGlobalPitchOffset();
@@ -4336,6 +4474,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
       // Legacy format: raw project JSON (backward compatibility)
       if (restorePersistentProjectState(rawString.toRawUTF8(),
                                         rawString.getNumBytesAsUTF8())) {
+        restoredJsonProject = true;
         // Sync legacy project values to cached state and notify host outside locks
         if (const auto *project = resolveRestoredProject()) {
           legacyPitchOffset = project->getGlobalPitchOffset();
@@ -4343,6 +4482,45 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
           cachedPitchOffset = legacyPitchOffset;
           cachedFormantShift = legacyFormantShift;
           notifyLegacyApvts = true;
+        }
+      }
+    }
+
+    if (!restoredJsonProject) {
+      if (onMsgThread) {
+        if (mainComponent != nullptr) {
+          auto displaced = mainComponent->exchangeProject(nullptr);
+          juce::ignoreUnused(displaced);
+        }
+        realtimeProcessor.setProject(nullptr);
+        refreshAtomicHasCachedProject();
+      } else {
+        if (!hasEditorOpenAtomic())
+          realtimeProcessor.setProject(nullptr);
+        if (mmJson != nullptr) {
+          const auto restoreGen =
+              stateRestoreGeneration.load(std::memory_order_acquire);
+          juce::MessageManager::callAsync([gate = lifetimeGate, restoreGen]() {
+            if (!gate || !gate->alive.load(std::memory_order_acquire))
+              return;
+            std::lock_guard<std::mutex> execLock(gate->execMutex);
+            if (!gate->alive.load(std::memory_order_acquire) ||
+                gate->owner == nullptr)
+              return;
+            auto *self = gate->owner;
+            if (self->stateRestoreGeneration.load(std::memory_order_acquire) !=
+                restoreGen)
+              return;
+            const juce::ScopedLock psl(self->processorStateLock);
+            if (self->araAnalysisController)
+              self->araAnalysisController->setProject(nullptr);
+            if (self->mainComponent != nullptr) {
+              auto displaced = self->mainComponent->exchangeProject(nullptr);
+              juce::ignoreUnused(displaced);
+            }
+            self->realtimeProcessor.setProject(nullptr);
+            self->refreshAtomicHasCachedProject();
+          });
         }
       }
     }
