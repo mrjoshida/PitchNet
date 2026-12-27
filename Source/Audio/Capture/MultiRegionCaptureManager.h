@@ -16,12 +16,12 @@ class Project;
 namespace pitchnet::capture
 {
 
-enum class CaptureState
+enum class CaptureState : std::uint8_t
 {
-    Idle,
-    WaitingForAudio,
-    Capturing,
-    Complete
+    Idle = 0,
+    WaitingForAudio = 1,
+    Capturing = 2,
+    Complete = 3
 };
 
 struct CaptureRegion
@@ -131,7 +131,7 @@ public:
     void processCaptureBlock(const juce::AudioBuffer<float>& input,
                              bool hostIsPlaying,
                              std::optional<std::int64_t> hostSamplePosition = std::nullopt) noexcept;
-    bool shouldFinalize() const noexcept { return shouldFinalizeFlag.load(std::memory_order_acquire); }
+    bool shouldFinalize() const noexcept;
     bool consumeDrainNotification() noexcept { return drainNotified.exchange(false, std::memory_order_acq_rel); }
     bool finalizeCapture() noexcept;
     bool wasLastArmTargetedRange() const noexcept { return lastArmWasTargetedRange.load(std::memory_order_acquire); }
@@ -164,12 +164,23 @@ public:
     // Inspection & maintenance.
     std::vector<RegionSnapshot> getRegionSnapshots() const;
     size_t getRegionCount() const;
+    size_t getRegionCountAtomic() const noexcept
+    {
+        return atomicRegionCount.load(std::memory_order_acquire);
+    }
     std::vector<std::pair<double, double>> getPlaybackRegionRangesSeconds() const;
     std::uint64_t getContentRevision() const noexcept { return contentRevision.load(std::memory_order_acquire); }
     double getSampleRate() const noexcept { return captureSampleRateAtomic.load(std::memory_order_acquire); }
-    CaptureState getState() const noexcept { return state.load(std::memory_order_acquire); }
+    CaptureState getState() const noexcept
+    {
+        return controlState(captureControl.load(std::memory_order_acquire));
+    }
     std::uint64_t getDroppedBlockCount() const noexcept { return droppedBlocks.load(std::memory_order_relaxed); }
     std::int64_t getTotalCapturedSamples() const;
+    std::int64_t getTotalCapturedSamplesAtomic() const noexcept
+    {
+        return atomicTotalCapturedSamples.load(std::memory_order_acquire);
+    }
     std::int64_t getMaxTotalCapturedSamples() const noexcept
     {
         return maxTotalCapturedSamples.load(std::memory_order_acquire);
@@ -192,6 +203,21 @@ private:
         std::uint64_t generation = 0;
     };
 
+    static constexpr std::uint64_t makeControl(std::uint64_t gen, CaptureState st) noexcept
+    {
+        return (gen << 2) | (static_cast<std::uint64_t>(st) & 0x3ull);
+    }
+    static constexpr std::uint64_t controlGen(std::uint64_t ctrl) noexcept
+    {
+        return ctrl >> 2;
+    }
+    static constexpr CaptureState controlState(std::uint64_t ctrl) noexcept
+    {
+        return static_cast<CaptureState>(ctrl & 0x3ull);
+    }
+    std::uint64_t transitionControlToIdleNextGen() noexcept;
+    void updateAtomicMetricsLocked() noexcept;
+
     bool ingestSamplesLocked(std::int64_t hostStartSample,
                              const juce::AudioBuffer<float>& audio,
                              double sampleRate,
@@ -207,10 +233,10 @@ private:
     static constexpr int kDescRingCapacity = 4096;
     static constexpr double kMaxTimelineHours = 24.0;
 
-    std::atomic<CaptureState> state{CaptureState::Idle};
-    std::atomic<bool> shouldFinalizeFlag{false};
+    // Low 2 bits store CaptureState; upper 62 bits store monotonic generation (>= 1).
+    std::atomic<std::uint64_t> captureControl{makeControl(1, CaptureState::Idle)};
+    std::atomic<std::uint64_t> finalizeRequestGeneration{0};
     std::atomic<bool> drainNotified{false};
-    std::atomic<std::uint64_t> activeGeneration{1};
     std::atomic<bool> targetRangeActive{false};
     std::atomic<bool> lastArmWasTargetedRange{false};
     std::atomic<std::int64_t> targetStartSample{0};
@@ -220,6 +246,8 @@ private:
     std::atomic<std::int64_t> maxTotalCapturedSamples{static_cast<std::int64_t>(44100) * kDefaultMaxCaptureSeconds};
     std::atomic<std::uint64_t> contentRevision{0};
     std::atomic<std::uint64_t> droppedBlocks{0};
+    std::atomic<size_t> atomicRegionCount{0};
+    std::atomic<std::int64_t> atomicTotalCapturedSamples{0};
 
     // Audio-thread-only tracking cursors.
     std::optional<std::int64_t> audioExpectedHostPos;
@@ -235,6 +263,7 @@ private:
     std::vector<ChunkDesc> descRing;
     int preparedChannels = 0;
     double captureSampleRate = 44100.0;
+    bool prepared = false;
 
     // Sparse region map protected by regionsMutex (never acquired on the audio thread).
     mutable std::mutex regionsMutex;

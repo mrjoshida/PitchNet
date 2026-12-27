@@ -1,8 +1,10 @@
 #include "../Source/Audio/Capture/MultiRegionCaptureManager.h"
+#include "../Source/Models/Project.h"
 #include "TestAssert.h"
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -289,6 +291,190 @@ void binarySerializationRoundTripAndCorruptRejection()
     }
 }
 
+void deserializeBeforePrepareAndMixedRateRejection()
+{
+    pitchnet::capture::MultiRegionCaptureManager src48;
+    src48.prepare(48000.0, 1, 128, 10, 1.0);
+    auto audio48 = makeConstantBlock(1, 48000 * 10, 0.25f);
+    CHECK(src48.ingestRegionAudio(0, audio48, 48000.0, false));
+    juce::MemoryBlock blob;
+    {
+        juce::MemoryOutputStream out(blob, false);
+        CHECK(src48.serializeRegions(out));
+    }
+
+    // Unprepared manager (default 44.1kHz budget) must still accept 10s @ 48kHz
+    // and then resample cleanly when prepare(44100.0) runs later.
+    pitchnet::capture::MultiRegionCaptureManager dst;
+    dst.setMaxCaptureSeconds(10);
+    {
+        juce::MemoryInputStream in(blob, false);
+        CHECK(dst.deserializeRegions(in));
+    }
+    CHECK(std::abs(dst.getSampleRate() - 48000.0) < 1.0);
+    CHECK(dst.getRegionCount() == 1);
+    dst.prepare(44100.0, 1, 128, 10, 1.0);
+    const auto snaps = dst.getRegionSnapshots();
+    CHECK(snaps.size() == 1);
+    CHECK(std::abs(snaps[0].sampleRate - 44100.0) < 1.0);
+    CHECK(std::abs((snaps[0].endSeconds - snaps[0].startSeconds) - 10.0) < 0.05);
+
+    // Mixed sample rates inside one serialized stream must be rejected cleanly.
+    juce::MemoryBlock mixed;
+    {
+        juce::MemoryOutputStream out(mixed, false);
+        out.writeInt(static_cast<int>(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureMagic));
+        out.writeInt(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureVersion);
+        out.writeInt(2);
+        auto writeOne = [&](std::int64_t start, double sr) {
+            out.writeInt64(start);
+            out.writeDouble(sr);
+            out.writeInt(1);
+            out.writeInt(16);
+            out.writeBool(false);
+            out.writeInt64(1);
+            out.writeBool(false);
+            out.writeInt(0);
+            for (int i = 0; i < 16; ++i)
+                out.writeFloat(0.1f);
+        };
+        writeOne(0, 48000.0);
+        writeOne(100, 44100.0);
+    }
+    {
+        juce::MemoryInputStream in(mixed, false);
+        CHECK(!dst.deserializeRegions(in));
+        CHECK(dst.getRegionCount() == 1);
+    }
+}
+
+void resamplingCloseRegionsPreservesMonotonicity()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(96000.0, 1, 64, 60, 1.0);
+    // 1-sample gap at 96kHz would round into collision at 44.1kHz without monotonic spans.
+    auto r1 = makeConstantBlock(1, 12, 0.3f);
+    auto r2 = makeConstantBlock(1, 15, -0.4f);
+    CHECK(mgr.ingestRegionAudio(12, r1, 96000.0, false));
+    CHECK(mgr.ingestRegionAudio(25, r2, 96000.0, false));
+
+    mgr.publishPlaybackSnapshot(44100.0);
+    mgr.prepare(44100.0, 1, 64, 60, 1.0);
+    const auto snaps = mgr.getRegionSnapshots();
+    CHECK(snaps.size() == 2);
+    CHECK(snaps[1].startSample >= snaps[0].endSample);
+
+    juce::MemoryBlock blob;
+    {
+        juce::MemoryOutputStream out(blob, false);
+        CHECK(mgr.serializeRegions(out));
+    }
+    pitchnet::capture::MultiRegionCaptureManager reloaded;
+    reloaded.prepare(44100.0, 1, 64, 60, 1.0);
+    {
+        juce::MemoryInputStream in(blob, false);
+        CHECK(reloaded.deserializeRegions(in));
+    }
+    CHECK(reloaded.getRegionCount() == 2);
+}
+
+void stateMachineStopRearmAndStaleFinalizeSafety()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(8000.0, 1, 64, 60, 1.0);
+    mgr.armCapture();
+    auto blk = makeConstantBlock(1, 64, 0.5f);
+    mgr.processCaptureBlock(blk, true, 0);
+    CHECK(mgr.getState() == pitchnet::capture::CaptureState::Capturing);
+    mgr.processCaptureBlock(blk, false);
+    CHECK(mgr.shouldFinalize());
+
+    // Stop clears finalize request and discards pre-stop chunks.
+    mgr.stopCapture();
+    CHECK(!mgr.shouldFinalize());
+    CHECK(mgr.getState() == pitchnet::capture::CaptureState::Idle);
+    CHECK(mgr.getRegionCount() == 0);
+
+    // Re-arm must NOT immediately finalize on the first playing block.
+    mgr.armCapture();
+    CHECK(!mgr.shouldFinalize());
+    mgr.processCaptureBlock(blk, true, 8000);
+    CHECK(mgr.getState() == pitchnet::capture::CaptureState::Capturing);
+    CHECK(!mgr.shouldFinalize());
+    mgr.processCaptureBlock(blk, false);
+    CHECK(mgr.shouldFinalize());
+    CHECK(mgr.finalizeCapture());
+    CHECK(!mgr.shouldFinalize());
+    mgr.drainCapturedChunks(nullptr);
+    CHECK(mgr.getRegionCount() == 1);
+    CHECK(mgr.getRegionSnapshots()[0].startSample == 8000);
+}
+
+void syncProcessedAudioSkipsDirtyAndPartialRegions()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(8000.0, 1, 64, 60, 1.0);
+    auto r1 = makeConstantBlock(1, 800, 0.2f);
+    auto r2 = makeConstantBlock(1, 800, 0.3f);
+    auto r3 = makeConstantBlock(1, 800, 0.4f);
+    CHECK(mgr.ingestRegionAudio(0, r1, 8000.0, false));
+    CHECK(mgr.ingestRegionAudio(1000, r2, 8000.0, true));
+    CHECK(mgr.ingestRegionAudio(2000, r3, 8000.0, false));
+
+    Project proj;
+    auto& ad = proj.getAudioData();
+    ad.sampleRate = 8000;
+    ad.waveform = makeConstantBlock(1, 2400, 0.9f); // covers r1 completely, r3 only partially
+    mgr.syncProcessedAudioFromProject(proj);
+
+    const auto snaps = mgr.getRegionSnapshots();
+    CHECK(snaps.size() == 3);
+    CHECK(snaps[0].hasProcessed);
+    CHECK(!snaps[1].hasProcessed); // skipped because dirty
+    CHECK(!snaps[2].hasProcessed); // skipped because pEnd (2800) > projSamples (2400)
+}
+
+void monoToStereoContiguousAppendDuplicatesChannel0()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(8000.0, 2, 64, 60, 1.0);
+    auto mono = makeConstantBlock(1, 100, 0.6f);
+    auto stereo = makeConstantBlock(2, 100, -0.2f);
+    CHECK(mgr.ingestRegionAudio(0, mono, 8000.0, true));
+    CHECK(mgr.ingestRegionAudio(100, stereo, 8000.0, true));
+
+    const auto dirty = mgr.getDirtyRegions(0.0);
+    CHECK(dirty.size() == 1);
+    CHECK(dirty[0].rawAudio.getNumChannels() == 2);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 50) - 0.6f) < 1e-5f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(1, 50) - 0.6f) < 1e-5f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 150) - (-0.2f)) < 1e-5f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(1, 150) - (-0.2f)) < 1e-5f);
+}
+
+void fifoWrapAroundAndOverflowDropAccounting()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    // Small ring (0.25s @ 8kHz = 2000 samples, clamped min 32768 samples).
+    mgr.prepare(8000.0, 1, 64, 60, 0.25);
+    mgr.armCapture();
+    auto blk = makeConstantBlock(1, 1024, 0.1f);
+    // Write 40 blocks = 40960 samples (> 32768) without draining: must drop excess safely.
+    for (int i = 0; i < 40; ++i)
+        mgr.processCaptureBlock(blk, true, i * 1024);
+    CHECK(mgr.getDroppedBlockCount() > 0);
+    mgr.drainCapturedChunks(nullptr);
+    const auto dropsAfterDrain = mgr.getDroppedBlockCount();
+    // Subsequent blocks after drain succeed and wrap around cleanly.
+    for (int i = 40; i < 50; ++i)
+        mgr.processCaptureBlock(blk, true, i * 1024);
+    CHECK(mgr.getDroppedBlockCount() == dropsAfterDrain);
+    mgr.processCaptureBlock(blk, false);
+    CHECK(mgr.finalizeCapture());
+    mgr.drainCapturedChunks(nullptr);
+    CHECK(mgr.getTotalCapturedSamples() > 32768);
+}
+
 } // namespace
 
 int main()
@@ -299,6 +485,12 @@ int main()
     sparsePlaybackGapPassthroughAndResampling();
     lockFreeSpscStressTest();
     binarySerializationRoundTripAndCorruptRejection();
+    deserializeBeforePrepareAndMixedRateRejection();
+    resamplingCloseRegionsPreservesMonotonicity();
+    stateMachineStopRearmAndStaleFinalizeSafety();
+    syncProcessedAudioSkipsDirtyAndPartialRegions();
+    monoToStereoContiguousAppendDuplicatesChannel0();
+    fifoWrapAroundAndOverflowDropAccounting();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

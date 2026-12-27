@@ -553,9 +553,6 @@ void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged,
 
     processor.updateProjectStateFromEditor(project);
 
-    if (processor.multiRegionCapture && processor.multiRegionCapture->getRegionCount() > 0)
-        processor.syncMultiRegionProcessedAudio(project);
-
     if (needsResynthesis)
         processor.requestPluginProjectRender(project);
     else if (processor.mainComponent == nullptr)
@@ -611,10 +608,17 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
             return {false, {}, "ARA region re-analysis could not be triggered (host editing, worker busy, or samples unavailable)."};
         return {true, "ara_reanalysis_triggered", {}};
     }
+
+    if (processor.isPlaybackRenderer())
+        return {false, {}, "Cannot arm non-ARA capture on an ARA playback renderer."};
 #endif
 
     const double hostSrRaw = processor.getHostSampleRate();
     const double hostRate = (std::isfinite(hostSrRaw) && hostSrRaw > 0.0) ? hostSrRaw : 44100.0;
+    const auto maxTimelineHost = static_cast<juce::int64>(
+        std::llround(hostRate * 3600.0 * 24.0));
+    if (endSample > maxTimelineHost)
+        return {false, {}, "Requested sample range exceeds maximum timeline length."};
     const auto maxSpanHost = static_cast<juce::int64>(
         std::llround(hostRate * PitchNetAudioProcessor::MAX_CAPTURE_SECONDS));
     if (endSample - startSample > maxSpanHost)

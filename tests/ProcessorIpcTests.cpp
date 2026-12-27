@@ -1033,6 +1033,8 @@ int main()
             std::atomic<bool> done{false};
             std::thread t([&]() {
                 httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
                 auto st = cli.Get("/state");
                 if (st && st->status == 200)
                 {
@@ -1045,8 +1047,7 @@ int main()
                 }
                 done.store(true);
             });
-            while (!done.load())
-                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            waitOnMessageThread([&]() { return done.load(); }, 10000);
             t.join();
             return ok.load();
         }, 5000);
@@ -1062,6 +1063,8 @@ int main()
             std::atomic<bool> done{false};
             std::thread t([&]() {
                 httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
                 auto st = cli.Get("/state");
                 if (st && st->status == 200)
                 {
@@ -1079,8 +1082,7 @@ int main()
                 }
                 done.store(true);
             });
-            while (!done.load())
-                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            waitOnMessageThread([&]() { return done.load(); }, 10000);
             t.join();
             return regionCount == 2 && r1Start == 48000 && r1End == 96000 &&
                    r2Start == 480000 && r2End == 528000;
@@ -1113,6 +1115,28 @@ int main()
             buf.clear();
             proc->processBlock(buf, midi);
             CHECK(buf.getMagnitude(0, 512) > 0.25f);
+
+            // Oversized host block (1024 > prepared 512) with +6 dB output gain keeps sparse playback
+            // and applies outputGainDb uniformly to gaps.
+            auto* gainParam = proc->getAPVTS().getParameter(PitchNetAudioProcessor::PARAM_OUTPUT_GAIN);
+            CHECK(gainParam != nullptr);
+            gainParam->setValueNotifyingHost(gainParam->convertTo0to1(6.0f));
+            const float expectedGap = 0.1f * std::pow(10.0f, 6.0f / 20.0f);
+            juce::AudioBuffer<float> bigBuf(2, 1024);
+            playHead.samplePos = 200000;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 1024; ++i)
+                    bigBuf.setSample(ch, i, 0.1f);
+            proc->processBlock(bigBuf, midi);
+            CHECK(std::abs(bigBuf.getSample(0, 100) - expectedGap) < 0.01f);
+            CHECK(std::abs(bigBuf.getSample(0, 900) - expectedGap) < 0.01f);
+
+            playHead.samplePos = 490000;
+            bigBuf.clear();
+            proc->processBlock(bigBuf, midi);
+            CHECK(bigBuf.getMagnitude(0, 512) > 0.5f);
+            CHECK(bigBuf.getMagnitude(0, 512, 512) > 0.5f);
+            gainParam->setValueNotifyingHost(gainParam->convertTo0to1(0.0f));
         }
 
         // 4. Re-trigger POST /capture/regions on existing Region 1 -> reanalysis_triggered
@@ -1141,6 +1165,8 @@ int main()
         std::atomic<bool> st2Done{false};
         std::thread st2Thread([&]() {
             httplib::Client cli("127.0.0.1", port2);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(5, 0);
             auto st = cli.Get("/state");
             if (st && st->status == 200)
                 reloadedCount = static_cast<int>(parseJson(st->body).getProperty("region_count", 0));

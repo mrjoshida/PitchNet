@@ -141,11 +141,14 @@ public:
   void updateProjectStateFromEditor(const Project &project);
   // `mode`: analyse in this mode (the user's) and replace the whole captured
   // timeline instead of merging into it (reanalyzeCapturedTimeline).
-  void requestCapturedAudioAnalysis(const juce::AudioBuffer<float> &buffer,
-                                    double sampleRate,
-                                    double timelineOffsetSeconds,
-                                    std::uint64_t pendingTakeId = 0,
-                                    std::optional<AnalysisModeState> mode = std::nullopt);
+  void requestCapturedAudioAnalysis(
+      const juce::AudioBuffer<float> &buffer,
+      double sampleRate,
+      double timelineOffsetSeconds,
+      std::uint64_t pendingTakeId = 0,
+      std::optional<AnalysisModeState> mode = std::nullopt,
+      std::optional<pitchnet::capture::DirtyRegionWorkItem> dirtyRegionItem =
+          std::nullopt);
   // Non-ARA capture: the user's choice of mode analyses the takes already
   // recorded again (their edits are discarded); whether any has edits.
   void reanalyzeCapturedTimeline(const AnalysisModeState &next);
@@ -453,6 +456,15 @@ private:
   };
   CaptureTakeLauncher captureTakeLauncher;
 
+  struct CaptureDrainTimer : juce::Timer {
+    std::function<void()> callback;
+    void timerCallback() override {
+      if (callback)
+        callback();
+    }
+  };
+  CaptureDrainTimer captureDrainTimer;
+
   /** Any thread but the audio thread. Keep the take and schedule analysis. */
   void storePendingCaptureTake(juce::AudioBuffer<float> audio,
                                double sampleRate,
@@ -699,7 +711,7 @@ private:
   std::atomic<bool> captureFinalizedWasTargeted{false};
   std::deque<pitchnet::capture::DirtyRegionWorkItem> dirtyRegionQueue;
   bool dirtyRegionAnalysisActive = false;
-  std::optional<pitchnet::capture::DirtyRegionWorkItem> activeDirtyRegion;
+  std::uint64_t captureAnalysisJobId = 0;
   std::optional<AnalysisModeState> pendingReanalyzeMode;
   bool pendingReanalyzeReplaceProject = false;
   // Audio-thread-only change detectors for CAPTURE_DIAG (issue #19).
