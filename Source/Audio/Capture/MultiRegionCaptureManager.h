@@ -148,7 +148,7 @@ public:
                               const juce::AudioPlayHead::PositionInfo* posInfo) noexcept;
     bool hasPlaybackSnapshot() const noexcept
     {
-        return activePlaybackPtr.load(std::memory_order_acquire) != nullptr;
+        return runtimeControl->activePlaybackPtr.load(std::memory_order_acquire) != nullptr;
     }
 
     // Message-thread draining, region storage, and playback snapshot publishing.
@@ -220,6 +220,7 @@ private:
     {
         std::atomic<int> playbackInFlight{0};
         std::atomic<int> captureInFlight{0};
+        std::atomic<const SparsePlaybackTimeline*> activePlaybackPtr{nullptr};
         std::int64_t playbackReadPosition = 0;
         bool playbackReadPositionValid = false;
 
@@ -303,7 +304,6 @@ private:
     std::uint64_t publishedSnapshotEpoch = 0;
     std::shared_ptr<const SparsePlaybackTimeline> currentSnapshot;
     std::vector<std::shared_ptr<const SparsePlaybackTimeline>> retiredSnapshots;
-    std::atomic<const SparsePlaybackTimeline*> activePlaybackPtr{nullptr};
     std::unique_ptr<AudioRuntimeControl> runtimeControl = std::make_unique<AudioRuntimeControl>();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MultiRegionCaptureManager)

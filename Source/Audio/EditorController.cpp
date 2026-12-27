@@ -870,6 +870,7 @@ void EditorController::classifyHostAudioAsync(
     std::vector<std::pair<juce::AudioBuffer<float>, double>> clips,
     std::function<void(std::vector<AnalysisModeState>)> onComplete)
 {
+  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
   isLoadingAudio = true;
   cancelLoadingFlag.store(true);
   if (loaderThread.joinable())
@@ -884,7 +885,6 @@ void EditorController::classifyHostAudioAsync(
   }
   cancelLoadingFlag.store(false);
 
-  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
   loaderThread = std::thread([this, clips = std::move(clips), onComplete, jobId]() mutable
                              {
     const auto superseded = [this, jobId] {

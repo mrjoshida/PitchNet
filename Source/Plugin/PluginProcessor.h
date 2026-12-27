@@ -721,10 +721,18 @@ private:
     bool replaceWholeProject = false;
     std::uint64_t reanalyzeBatchId = 0;
   };
+  struct ActiveReanalyzeBatch {
+    std::uint64_t batchId = 0;
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    std::optional<AnalysisModeState> modeOverride;
+    bool replaceWholeProject = false;
+  };
   juce::CriticalSection captureControlLock;
   std::atomic<unsigned int> pendingFinalizeMask{0};
   mutable juce::CriticalSection captureQueueLock;
   std::deque<QueuedDirtyRegion> dirtyRegionQueue;
+  std::optional<ActiveReanalyzeBatch> activeReanalyzeBatch;
   std::uint64_t nextReanalyzeBatchId = 1;
   bool dirtyRegionAnalysisActive = false;
   std::atomic<std::uint64_t> captureAnalysisJobId{0};

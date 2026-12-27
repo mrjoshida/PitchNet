@@ -654,49 +654,55 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
         return {true, "reanalysis_triggered", {}};
     }
 
-    if (auto* project = getActiveProject())
+    const bool hasMultiRegions =
+        processor.multiRegionCapture && processor.multiRegionCapture->getRegionCount() > 0;
+    if (!hasMultiRegions)
     {
-        const auto& audioData = project->getAudioData();
-        const int rate = audioData.sampleRate > 0
-            ? audioData.sampleRate
-            : static_cast<int>(std::lround(std::max(1.0, hostRate)));
-        const auto& recorded = audioData.originalWaveform.getNumSamples() > 0
-            ? audioData.originalWaveform
-            : audioData.waveform;
-
-        if (recorded.getNumSamples() > 0 && rate > 0)
+        if (auto* project = getActiveProject())
         {
-            const double scale = static_cast<double>(rate) / hostRate;
-            if (!std::isfinite(scale) || scale <= 0.0)
-                return {false, {}, "Invalid sample rate configuration."};
-            const double maxLocal = static_cast<double>(recorded.getNumSamples());
+            const auto& audioData = project->getAudioData();
+            const int rate = audioData.sampleRate > 0
+                ? audioData.sampleRate
+                : static_cast<int>(std::lround(std::max(1.0, hostRate)));
+            const auto& recorded = audioData.originalWaveform.getNumSamples() > 0
+                ? audioData.originalWaveform
+                : audioData.waveform;
 
-            // Non-ARA recorded buffers are already padded onto the host timeline starting at sample 0.
-            const double localStartD = std::clamp(static_cast<double>(startSample) * scale, 0.0, maxLocal);
-            const double localEndD = std::clamp(static_cast<double>(endSample) * scale, localStartD, maxLocal);
-            if (!std::isfinite(localStartD) || !std::isfinite(localEndD))
-                return {false, {}, "Requested sample range could not be represented safely."};
-            const int localStart = static_cast<int>(std::llround(localStartD));
-            const int localEnd = static_cast<int>(std::llround(localEndD));
-
-            if (localEnd > localStart)
+            if (recorded.getNumSamples() > 0 && rate > 0)
             {
-                if (processor.araAnalysisController && processor.araAnalysisController->isLoading())
-                    return {false, {}, "Analysis is already in progress."};
+                const double scale = static_cast<double>(rate) / hostRate;
+                if (!std::isfinite(scale) || scale <= 0.0)
+                    return {false, {}, "Invalid sample rate configuration."};
+                const double maxLocal = static_cast<double>(recorded.getNumSamples());
 
-                const int sliceSamples = localEnd - localStart;
-                juce::AudioBuffer<float> slice(recorded.getNumChannels(), sliceSamples);
-                for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
-                    slice.copyFrom(ch, 0, recorded, ch, localStart, sliceSamples);
+                // Non-ARA recorded buffers are already padded onto the host timeline starting at sample 0.
+                const double localStartD = std::clamp(static_cast<double>(startSample) * scale, 0.0, maxLocal);
+                const double localEndD = std::clamp(static_cast<double>(endSample) * scale, localStartD, maxLocal);
+                if (!std::isfinite(localStartD) || !std::isfinite(localEndD))
+                    return {false, {}, "Requested sample range could not be represented safely."};
+                const int localStart = static_cast<int>(std::llround(localStartD));
+                const int localEnd = static_cast<int>(std::llround(localEndD));
 
-                // Re-analyze the sub-range directly into the legacy project without
-                // populating multiRegionCapture (which would switch playback sparse
-                // and silence samples outside the sub-range).
-                const double localStartSec =
-                    static_cast<double>(localStart) / static_cast<double>(rate);
-                processor.requestCapturedAudioAnalysis(slice, static_cast<double>(rate),
-                                                       localStartSec);
-                return {true, "reanalysis_triggered", {}};
+                if (localEnd > localStart)
+                {
+                    if (processor.araAnalysisController && processor.araAnalysisController->isLoading())
+                        return {false, {}, "Analysis is already in progress."};
+
+                    const int sliceSamples = localEnd - localStart;
+                    juce::AudioBuffer<float> slice(recorded.getNumChannels(), sliceSamples);
+                    for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
+                        slice.copyFrom(ch, 0, recorded, ch, localStart, sliceSamples);
+
+                    // Re-analyze the sub-range directly into the legacy project without
+                    // populating multiRegionCapture (which would switch playback sparse
+                    // and silence samples outside the sub-range).
+                    const double localStartSec =
+                        static_cast<double>(localStart) / static_cast<double>(rate);
+                    processor.requestCapturedAudioAnalysis(slice, static_cast<double>(rate),
+                                                           localStartSec);
+                    return {true, "reanalysis_triggered", {}};
+                }
+                return {false, {}, "Requested range lies outside the existing non-ARA project."};
             }
         }
     }

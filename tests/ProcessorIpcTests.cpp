@@ -482,12 +482,16 @@ int main()
                         "/capture/regions",
                         "{\"start_sample\":0,\"end_sample\":20000000}",
                         "application/json");
-                    const auto capOorVar = capOor != nullptr ? parseJson(capOor->body) : juce::var();
+                    auto stAfterCap = cli.Get("/state");
+                    const auto capRegionsVar = stAfterCap != nullptr
+                        ? parseJson(stAfterCap->body).getProperty("capture_regions", juce::var())
+                        : juce::var();
+                    const auto* capRegionsArr = capRegionsVar.getArray();
                     auto nAfter = cli.Get("/notes");
                     hlOk.store(e2 != nullptr && e2->status == 200 &&
-                               capOor != nullptr && capOor->status == 200 &&
-                               capOorVar.getProperty("mode", "").toString() == "capture_armed" &&
+                               capOor != nullptr && capOor->status == 409 &&
                                capTooBig != nullptr && capTooBig->status == 409 &&
+                               capRegionsArr != nullptr && capRegionsArr->size() == 0 &&
                                nAfter != nullptr && nAfter->status == 200 &&
                                static_cast<int>(parseJson(nAfter->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 72);
                 hlDone.store(true);
@@ -1210,10 +1214,14 @@ int main()
         {
             juce::AudioBuffer<float> negBuf(2, 1024);
             juce::MidiBuffer negMidi;
-            negBuf.clear();
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 1024; ++i)
+                    negBuf.setSample(ch, i, i < 256 ? 0.111f : 0.0f);
             playHead.playing = true;
             playHead.samplePos = -256;
             proc->processBlock(negBuf, negMidi);
+            CHECK(std::abs(negBuf.getSample(0, 100) - 0.111f) < 1e-5f);
+            CHECK(std::abs(negBuf.getSample(1, 200) - 0.111f) < 1e-5f);
             CHECK(negBuf.getMagnitude(0, 512, 512) > 0.15f);
         }
         proc.reset();
@@ -1239,6 +1247,7 @@ int main()
                     .getProperty("port", 0));
             CHECK(fbPort > 0);
             int fbStatus = 0;
+            int fbOorStatus = 0;
             juce::String fbMode;
             int fbCaptureRegions = -1;
             std::atomic<bool> fbDone{false};
@@ -1246,6 +1255,10 @@ int main()
                 httplib::Client cli("127.0.0.1", fbPort);
                 cli.set_connection_timeout(5, 0);
                 cli.set_read_timeout(5, 0);
+                auto oor = cli.Post("/capture/regions",
+                                    "{\"start_sample\":5000000,\"end_sample\":5001000}",
+                                    "application/json");
+                fbOorStatus = oor ? oor->status : -1;
                 auto r = cli.Post("/capture/regions",
                                   "{\"start_sample\":48000,\"end_sample\":64000}",
                                   "application/json");
@@ -1264,9 +1277,11 @@ int main()
             });
             waitOnMessageThread([&]() { return fbDone.load(); }, 10000);
             fbThread.join();
+            CHECK(fbOorStatus == 409);
             CHECK(fbStatus == 200);
             CHECK(fbMode == "reanalysis_triggered");
             CHECK(fbCaptureRegions == 0);
+            CHECK(!fbProc->isCaptureArmed());
         }
 
         auto reloaded = std::make_unique<PitchNetAudioProcessor>();
