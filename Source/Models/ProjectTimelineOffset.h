@@ -25,6 +25,8 @@ inline bool repadProjectToTimelineOffset(Project &project,
   // are in timeline frames already and are never re-padded.
   if (project.isPolyphonic() || project.getPendingPolyphonicRestore() != nullptr)
     return false;
+  if (!std::isfinite(timelineOffsetSeconds))
+    return false;
   if (audioData.waveform.getNumSamples() == 0 || audioData.sampleRate <= 0) {
     audioData.timelineOffsetSeconds = std::max(0.0, timelineOffsetSeconds);
     return false;
@@ -32,8 +34,7 @@ inline bool repadProjectToTimelineOffset(Project &project,
 
   const double newOffsetSeconds = std::max(0.0, timelineOffsetSeconds);
   const double oldOffsetSeconds = std::max(0.0, audioData.timelineOffsetSeconds);
-  if (!std::isfinite(timelineOffsetSeconds) ||
-      !std::isfinite(audioData.timelineOffsetSeconds))
+  if (!std::isfinite(audioData.timelineOffsetSeconds))
     return false;
   if (std::abs(newOffsetSeconds - oldOffsetSeconds) < 0.000001)
     return false;

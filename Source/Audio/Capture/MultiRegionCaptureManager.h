@@ -162,7 +162,9 @@ public:
     }
 
     // Message-thread draining, region storage, and playback snapshot publishing.
-    int drainCapturedChunks(std::vector<DrainedChunk>* outChunks = nullptr);
+    int drainCapturedChunks(std::vector<DrainedChunk>* outChunks = nullptr,
+                            bool* outDrainedFinalized = nullptr,
+                            bool* outFinalizedTargeted = nullptr);
     bool ingestRegionAudio(std::int64_t startSample,
                            const juce::AudioBuffer<float>& audio,
                            double sampleRate,

@@ -1326,6 +1326,7 @@ int main()
             postCapture(offset14h, offset14h + 2048, h2Status, h2Mode);
             CHECK(h2Status == 409);
             juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+            CHECK(!proc->hasQueuedDirtyRegions());
         }
 
         // H3: headless superseding reanalyze/cancel preserves the prior analyzed project snapshot.
@@ -1338,7 +1339,8 @@ int main()
             CHECK(h3Proc->projectForPersistentState()->getNotes().size() == 3);
             h3Proc->reanalyzeCapturedTimeline(h3Proj.getAnalysisMode());
             h3Proc->reanalyzeCapturedTimeline(h3Proj.getAnalysisMode());
-            // Immediately after superseding, previous snapshot must still be intact.
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+            // After superseding and pumping the message loop, previous snapshot must still be intact.
             CHECK(h3Proc->projectForPersistentState() != nullptr);
             CHECK(h3Proc->projectForPersistentState()->getNotes().size() == 3);
         }

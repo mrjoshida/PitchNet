@@ -676,19 +676,23 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
         if (auto* project = getActiveProject())
         {
             const auto& audioData = project->getAudioData();
-            const int rate = audioData.sampleRate > 0
-                ? audioData.sampleRate
-                : static_cast<int>(std::lround(std::max(1.0, hostRate)));
             const auto take = project->getPolyphonicTake();
-            const auto& recorded = (take != nullptr && take->source.getNumSamples() > 0)
+            const bool usePolySource = take != nullptr && take->source.getNumSamples() > 0;
+            const double rateD =
+                (usePolySource && std::isfinite(take->sourceRate) && take->sourceRate > 0.0)
+                    ? take->sourceRate
+                    : (audioData.sampleRate > 0
+                           ? static_cast<double>(audioData.sampleRate)
+                           : std::max(1.0, std::round(hostRate)));
+            const auto& recorded = usePolySource
                 ? take->source
                 : (audioData.originalWaveform.getNumSamples() > 0
                     ? audioData.originalWaveform
                     : audioData.waveform);
 
-            if (recorded.getNumSamples() > 0 && rate > 0)
+            if (recorded.getNumSamples() > 0 && std::isfinite(rateD) && rateD > 0.0)
             {
-                const double scale = static_cast<double>(rate) / hostRate;
+                const double scale = rateD / hostRate;
                 if (!std::isfinite(scale) || scale <= 0.0)
                     return {false, {}, "Invalid sample rate configuration."};
                 const double maxLocal = static_cast<double>(recorded.getNumSamples());
@@ -715,8 +719,8 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
                     // populating multiRegionCapture (which would switch playback sparse
                     // and silence samples outside the sub-range).
                     const double localStartSec =
-                        static_cast<double>(localStart) / static_cast<double>(rate);
-                    processor.requestCapturedAudioAnalysis(slice, static_cast<double>(rate),
+                        static_cast<double>(localStart) / rateD;
+                    processor.requestCapturedAudioAnalysis(slice, rateD,
                                                            localStartSec);
                     return {true, "reanalysis_triggered", {}};
                 }

@@ -424,10 +424,9 @@ private:
    *  deactivated the plug-in instead of sending a transport-stopped block. */
   bool finalizeCaptureForHostStop(bool deferAnalysis = false,
                                   bool *outTargeted = nullptr);
-  /** Audio thread: flag that a capture finalized without logging or posting messages. */
-  void dispatchFinalizedCaptureFromAudioThread(bool targetedRange) noexcept;
   /** Non-audio thread: notify the message thread that a capture finalized. */
   void dispatchFinalizedCapture(bool targetedRange);
+  bool shouldKeepCaptureDrainTimerRunning() const;
 
   // ---- Captured-but-not-yet-analyzed take (issue #19) ----------------------
   // Ableton destroys and re-creates the plug-in instance as part of a freeze,
@@ -571,7 +570,7 @@ private:
   MainViewViewportState viewportState;
   std::uintptr_t araAnalysisSourceKey = 0;
   std::atomic<bool> araAnalysisLoading{false};
-  bool araAnalysisReady = false;
+  std::atomic<bool> araAnalysisReady{false};
   std::atomic<double> araAnalysisTimelineOffsetSeconds{0.0};
   std::unique_ptr<Project> araAnalysisProjectSnapshot;
   // Built on demand from araAnalysisProjectSnapshot. Serialising a

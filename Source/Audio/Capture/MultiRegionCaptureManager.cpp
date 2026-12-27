@@ -829,6 +829,8 @@ bool MultiRegionCaptureManager::processPlaybackBlock(
     if (rt == nullptr)
         return false;
     InFlightGuard guard(rt->playbackInFlight);
+    if (rt->preparing.load(std::memory_order_seq_cst))
+        return false;
     const auto* snap = rt->activePlaybackPtr.load(std::memory_order_seq_cst);
     if (snap == nullptr || snap->slices.empty() || !isValidSampleRate(snap->sampleRate))
     {
@@ -1019,8 +1021,14 @@ void MultiRegionCaptureManager::drainFifoLocked(std::vector<DrainedChunk>* outCh
     }
 }
 
-int MultiRegionCaptureManager::drainCapturedChunks(std::vector<DrainedChunk>* outChunks)
+int MultiRegionCaptureManager::drainCapturedChunks(std::vector<DrainedChunk>* outChunks,
+                                                   bool* outDrainedFinalized,
+                                                   bool* outFinalizedTargeted)
 {
+    if (outDrainedFinalized != nullptr)
+        *outDrainedFinalized = false;
+    if (outFinalizedTargeted != nullptr)
+        *outFinalizedTargeted = false;
     int result = 0;
     const auto snapCtrl = runtimeControl->captureControl.load(std::memory_order_seq_cst);
     const bool wasComplete = controlState(snapCtrl) == CaptureState::Complete;
@@ -1047,9 +1055,15 @@ int MultiRegionCaptureManager::drainCapturedChunks(std::vector<DrainedChunk>* ou
     if (wasComplete)
     {
         std::uint64_t expected = snapCtrl;
-        runtimeControl->captureControl.compare_exchange_strong(
-            expected, makeControl(snapGen + 1, CaptureState::Idle, false),
-            std::memory_order_acq_rel, std::memory_order_acquire);
+        if (runtimeControl->captureControl.compare_exchange_strong(
+                expected, makeControl(snapGen + 1, CaptureState::Idle, false),
+                std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            if (outDrainedFinalized != nullptr)
+                *outDrainedFinalized = true;
+            if (outFinalizedTargeted != nullptr)
+                *outFinalizedTargeted = controlTargeted(snapCtrl);
+        }
     }
     reclaimRetiredSnapshots();
     return result;
@@ -1090,6 +1104,16 @@ bool MultiRegionCaptureManager::ingestSamplesLocked(std::int64_t hostStartSample
     const juce::AudioBuffer<float>* src = &audio;
     if (isValidSampleRate(captureSampleRate) && !juce::approximatelyEqual(sampleRate, captureSampleRate))
     {
+        const double estOutD = static_cast<double>(audio.getNumSamples()) *
+                               captureSampleRate / sampleRate;
+        const std::int64_t maxTotalPre = maxTotalCapturedSamples.load(std::memory_order_acquire);
+        if (!std::isfinite(estOutD) || estOutD <= 0.0 ||
+            estOutD > static_cast<double>(kMaxBufferSamples) ||
+            (maxTotalPre > 0 && estOutD > static_cast<double>(maxTotalPre) + 2.0))
+        {
+            runtimeControl->droppedBlocks.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         const double startSec = static_cast<double>(hostStartSample) / sampleRate;
         working = AudioResampler::resample(audio, sampleRate, captureSampleRate);
         hostStartSample = std::max<std::int64_t>(

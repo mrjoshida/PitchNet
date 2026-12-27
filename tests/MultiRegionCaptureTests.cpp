@@ -918,6 +918,35 @@ void round8PrepareRaceGenZeroAndMaxRegionCap()
         reloaded.syncProcessedAudioFromProject(proj);
         CHECK(reloaded.getContentRevision() == rev1);
     }
+
+    // M7: pre-resample budget rejection (8kHz -> 384kHz, 48x upsample).
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(384000.0, 1, 64, 1, 1.0)); // maxTotal = 384000
+        const auto dropsBefore = mgr.getDroppedBlockCount();
+        CHECK(!mgr.ingestRegionAudio(0, makeConstantBlock(1, 10000, 0.2f), 8000.0, false));
+        CHECK(mgr.getDroppedBlockCount() == dropsBefore + 1);
+        CHECK(mgr.getRegionCount() == 0);
+    }
+
+    // H2: drainCapturedChunks atomically reports finalized Complete -> Idle transition once.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(8000.0, 1, 64, 60, 1.0));
+        CHECK(mgr.armCaptureRange(0, 64));
+        mgr.processCaptureBlock(makeConstantBlock(1, 64, 0.4f), true, 0);
+        bool targeted = false;
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(targeted);
+        bool drainedFinalized = false;
+        bool drainedTargeted = false;
+        mgr.drainCapturedChunks(nullptr, &drainedFinalized, &drainedTargeted);
+        CHECK(drainedFinalized);
+        CHECK(drainedTargeted);
+        CHECK(mgr.getState() == pitchnet::capture::CaptureState::Idle);
+        mgr.drainCapturedChunks(nullptr, &drainedFinalized, &drainedTargeted);
+        CHECK(!drainedFinalized);
+    }
 }
 
 } // namespace
