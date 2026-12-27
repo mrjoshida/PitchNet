@@ -90,6 +90,10 @@ public:
   void getStateInformation(juce::MemoryBlock &destData) override;
   void setStateInformation(const void *data, int sizeInBytes) override;
   void updateTrackProperties(const TrackProperties &properties) override;
+  juce::String getHostTrackName() const {
+    const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+    return hostTrackName;
+  }
 
   // Mode detection
   bool isARAModeActive() const;
@@ -109,6 +113,7 @@ public:
     }
   }
   PitchUndoManager* getTrackUndoManager(const juce::String& key);
+  PitchUndoManager* getUndoManager() const noexcept { return undoManager.get(); }
   std::function<PitchUndoManager*(const juce::String&)> onAraUndoManagerRequested;
   void bindAraUndoManager(PitchUndoManager* fallback);
   // Note assignment mode (the editor's, message thread): the clip on the

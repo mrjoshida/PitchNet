@@ -428,7 +428,8 @@ public:
   // active region, switches the canvas to it). Used for selection-driven
   // per-region editing without disturbing the composite pipeline.
   bool isHostEditing() const { return hostEditing; }
-  void requestRegionCanvasAnalysis(juce::ARAPlaybackRegion *region);
+  void requestRegionCanvasAnalysis(juce::ARAPlaybackRegion *region,
+                                   PitchNetAudioProcessor *targetProcessor = nullptr);
   void setCurrentPlaybackRegion(juce::ARAPlaybackRegion *region);
 
   void setMainComponent(IMainView *mc);
@@ -440,6 +441,8 @@ public:
     realtimeProcessor = processor;
   }
   RealtimePitchProcessor *getRealtimeProcessor();
+  void registerProcessor(PitchNetAudioProcessor *processor);
+  void unregisterProcessor(PitchNetAudioProcessor *processor);
   void setOwningProcessor(PitchNetAudioProcessor *processor);
   void releaseOwningProcessor(PitchNetAudioProcessor *processor);
   // ARA hosts may bind several processor instances to one document controller.
@@ -516,6 +519,9 @@ private:
   void flushPendingAraRegionProjects();
   void snapshotRegionState(juce::ARAPlaybackRegion &region);
   PitchNetAudioProcessor *getRegionCanvasProcessor() const;
+  PitchNetAudioProcessor *findProcessorForModificationKey(const juce::String &liveKey) const;
+  PitchNetAudioProcessor *findProcessorForRegion(const juce::ARAPlaybackRegion *region) const;
+  std::vector<PitchNetAudioProcessor *> registeredProcessors;
 
   bool hostEditing = false;
   bool hostMusicalTimelineDirty = false;

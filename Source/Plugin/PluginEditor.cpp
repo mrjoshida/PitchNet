@@ -346,8 +346,8 @@ PitchNetAudioProcessorEditor::~PitchNetAudioProcessorEditor() {
         // here: both are owned by the processor and must stay live so ARA
         // playback and project restore keep working headlessly after the editor
         // closes. The processor detaches them in its destructor.
+        pitchDocController->releaseEditorProcessor(&audioProcessor);
         if (pitchDocController->getMainComponent() == mainView.get()) {
-          pitchDocController->releaseEditorProcessor(&audioProcessor);
           pitchDocController->setMainComponent(nullptr);
         }
       }
@@ -701,6 +701,43 @@ void PitchNetAudioProcessorEditor::setupARAMode() {
 
   refreshAraRegionList();
 
+  auto *juceDocument =
+      static_cast<juce::ARADocument *>(docController->getDocument());
+  if (auto *instanceSequence = resolveInstanceRegionSequence(juceDocument)) {
+    const auto isUsable = [instanceSequence](juce::ARAPlaybackRegion *region) {
+      return region != nullptr &&
+             region->getRegionSequence() == instanceSequence &&
+             region->getAudioModification() != nullptr &&
+             region->getAudioModification()->getAudioSource() != nullptr;
+    };
+
+    juce::ARAPlaybackRegion *target = nullptr;
+    if (auto *editorView = getARAEditorView()) {
+      const auto &viewSelection = editorView->getViewSelection();
+      for (auto *r : viewSelection.getPlaybackRegions<juce::ARAPlaybackRegion>())
+        if (isUsable(r)) { target = r; break; }
+      if (target == nullptr)
+        for (auto *r : viewSelection.getEffectivePlaybackRegions<juce::ARAPlaybackRegion>())
+          if (isUsable(r)) { target = r; break; }
+    }
+    if (target == nullptr) {
+      for (auto *r : instanceSequence->getPlaybackRegions<juce::ARAPlaybackRegion>()) {
+        if (!isUsable(r))
+          continue;
+        if (target == nullptr ||
+            r->getStartInPlaybackTime() < target->getStartInPlaybackTime())
+          target = r;
+      }
+    }
+
+    if (target != nullptr) {
+      pitchDocController->setCurrentPlaybackRegion(target);
+      audioProcessor.setActiveAraRegion(target);
+      refreshAraRegionList();
+      return;
+    }
+  }
+
   if (syncInitialARASelectionFromHost())
     return;
 
@@ -720,9 +757,7 @@ void PitchNetAudioProcessorEditor::setupARAMode() {
   }
 
   // Check for existing audio sources
-  auto *juceDocument = docController->getDocument();
-  if (pitchDocController->processExistingAudioSources(
-          static_cast<juce::ARADocument *>(juceDocument))) {
+  if (pitchDocController->processExistingAudioSources(juceDocument)) {
     audioProcessor.setActiveAraRegion(
         pitchDocController->getCurrentPlaybackRegion());
     return;
@@ -798,6 +833,51 @@ void PitchNetAudioProcessorEditor::syncAAXARAPlayheadStateFromHost() {
 }
 
 #if JucePlugin_Enable_ARA
+juce::ARARegionSequence *
+PitchNetAudioProcessorEditor::resolveInstanceRegionSequence(
+    juce::ARADocument *document) const {
+  if (auto *pr = audioProcessor.getPlaybackRenderer()) {
+    for (auto *r : pr->getPlaybackRegions<juce::ARAPlaybackRegion>())
+      if (r != nullptr && r->getRegionSequence() != nullptr)
+        return r->getRegionSequence();
+  }
+
+  if (auto *er = audioProcessor.getEditorRenderer()) {
+    for (auto *r : er->getPlaybackRegions<juce::ARAPlaybackRegion>())
+      if (r != nullptr && r->getRegionSequence() != nullptr)
+        return r->getRegionSequence();
+    for (auto *seq : er->getRegionSequences<juce::ARARegionSequence>())
+      if (seq != nullptr)
+        return seq;
+  }
+
+  if (document != nullptr) {
+    const auto trackName = audioProcessor.getHostTrackName().trim();
+    if (trackName.isNotEmpty()) {
+      std::vector<juce::ARARegionSequence *> exactMatches;
+      std::vector<juce::ARARegionSequence *> ciMatches;
+      for (auto *seq : document->getRegionSequences<juce::ARARegionSequence>()) {
+        if (seq == nullptr)
+          continue;
+        const char *rawName = seq->getName();
+        const auto seqName = rawName != nullptr ? juce::String::fromUTF8(rawName).trim() : juce::String();
+        if (seqName.isEmpty())
+          continue;
+        if (seqName == trackName)
+          exactMatches.push_back(seq);
+        if (seqName.equalsIgnoreCase(trackName))
+          ciMatches.push_back(seq);
+      }
+      if (exactMatches.size() == 1)
+        return exactMatches.front();
+      if (exactMatches.empty() && ciMatches.size() == 1)
+        return ciMatches.front();
+    }
+  }
+
+  return nullptr;
+}
+
 bool PitchNetAudioProcessorEditor::syncInitialARASelectionFromHost() {
   auto *editorView = getARAEditorView();
   if (editorView == nullptr)
@@ -881,8 +961,11 @@ PitchNetAudioProcessorEditor::collectAraPlaybackRegions() const {
   // Regions this instance renders.
   if (auto *renderer = audioProcessor.getPlaybackRenderer())
     addRegions(renderer->getPlaybackRegions<juce::ARAPlaybackRegion>());
-  if (auto *editorRenderer = audioProcessor.getEditorRenderer())
+  if (auto *editorRenderer = audioProcessor.getEditorRenderer()) {
     addRegions(editorRenderer->getPlaybackRegions<juce::ARAPlaybackRegion>());
+    for (auto *sequence : editorRenderer->getRegionSequences<juce::ARARegionSequence>())
+      addSequence(sequence);
+  }
 
   auto *editorView = getARAEditorView();
   if (editorView == nullptr)
@@ -1471,11 +1554,22 @@ void PitchNetAudioProcessorEditor::onNewSelection(
   if (auto *renderer = audioProcessor.getPlaybackRenderer())
     rendererRegions = renderer->getPlaybackRegions<juce::ARAPlaybackRegion>();
 
+  juce::ARARegionSequence *instanceSequence = nullptr;
+  if (rendererRegions.empty()) {
+    if (auto *editorView = getARAEditorView())
+      if (auto *docController = editorView->getDocumentController())
+        instanceSequence = resolveInstanceRegionSequence(
+            static_cast<juce::ARADocument *>(docController->getDocument()));
+  }
+
   const auto isAssignedToThisInstance =
-      [&rendererRegions](juce::ARAPlaybackRegion *region) {
-        return rendererRegions.empty() ||
-               std::find(rendererRegions.begin(), rendererRegions.end(),
-                         region) != rendererRegions.end();
+      [&rendererRegions, instanceSequence](juce::ARAPlaybackRegion *region) {
+        if (!rendererRegions.empty())
+          return std::find(rendererRegions.begin(), rendererRegions.end(),
+                           region) != rendererRegions.end();
+        if (instanceSequence != nullptr)
+          return region->getRegionSequence() == instanceSequence;
+        return true;
       };
 
   const auto pickAssignedRegion =
@@ -1512,6 +1606,8 @@ void PitchNetAudioProcessorEditor::onNewSelection(
   }
 
   if (target == nullptr) {
+    if (instanceSequence != nullptr && audioProcessor.getActiveAraRegionKey().isNotEmpty())
+      return;
     if (!regions.empty())
       target = regions.front();
     else if (!effective.empty())

@@ -39,6 +39,11 @@ public:
     bool isInteractiveDragActive() const override;
     bool isActiveProjectHydratedForEditing() const override;
     juce::String getActiveRegionKey() const override;
+    bool shouldPublishDescriptor() const override;
+    juce::String getInstanceRole() const override;
+    bool isAraBound() const override;
+    juce::StringArray getAraRoles() const override;
+    bool hasEditorOpen() const override;
 
     Project* getActiveProject() override;
     Project* getProjectForRegionKey(const juce::String& regionKey) override;
@@ -49,6 +54,8 @@ public:
                                              juce::int64 endSample) override;
 
 private:
+    bool hasAnyHydratedProject() const;
+
     PitchNetAudioProcessor& processor;
     std::unique_ptr<HttpControlBridge> bridge;
 

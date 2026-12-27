@@ -1439,6 +1439,25 @@ RealtimePitchProcessor *PitchNetDocumentController::getRealtimeProcessor() {
   return realtimeProcessor;
 }
 
+void PitchNetDocumentController::registerProcessor(
+    PitchNetAudioProcessor *processor) {
+  if (processor == nullptr)
+    return;
+  if (std::find(registeredProcessors.begin(), registeredProcessors.end(),
+                processor) == registeredProcessors.end())
+    registeredProcessors.push_back(processor);
+}
+
+void PitchNetDocumentController::unregisterProcessor(
+    PitchNetAudioProcessor *processor) {
+  if (processor == nullptr)
+    return;
+  registeredProcessors.erase(
+      std::remove(registeredProcessors.begin(), registeredProcessors.end(),
+                  processor),
+      registeredProcessors.end());
+}
+
 void PitchNetDocumentController::setOwningProcessor(
     PitchNetAudioProcessor *processor) {
   if (processor == nullptr) {
@@ -1448,6 +1467,7 @@ void PitchNetDocumentController::setOwningProcessor(
     return;
   }
 
+  registerProcessor(processor);
   owningProcessor = processor;
   ensureHeadlessPlaybackBinding();
   flushPendingAraRegionProjects();
@@ -1467,14 +1487,23 @@ void PitchNetDocumentController::releaseOwningProcessor(
 
 void PitchNetDocumentController::setEditorProcessor(
     PitchNetAudioProcessor *processor) {
+  registerProcessor(processor);
   editorProcessor = processor;
   flushPendingAraRegionProjects();
 }
 
 void PitchNetDocumentController::releaseEditorProcessor(
     PitchNetAudioProcessor *processor) {
-  if (processor != nullptr && editorProcessor == processor)
-    editorProcessor = nullptr;
+  if (processor == nullptr || editorProcessor != processor)
+    return;
+  editorProcessor = nullptr;
+  for (auto *candidate : registeredProcessors) {
+    if (candidate != nullptr && candidate != processor &&
+        candidate->getMainComponent() != nullptr) {
+      editorProcessor = candidate;
+      break;
+    }
+  }
 }
 
 PitchNetAudioProcessor *
@@ -1483,6 +1512,38 @@ PitchNetDocumentController::getRegionCanvasProcessor() const {
       editorProcessor->getMainComponent() != nullptr)
     return editorProcessor;
   return owningProcessor;
+}
+
+PitchNetAudioProcessor *
+PitchNetDocumentController::findProcessorForModificationKey(
+    const juce::String &liveKey) const {
+  if (liveKey.isEmpty())
+    return nullptr;
+
+  for (auto *p : registeredProcessors)
+    if (p != nullptr && p->getMainComponent() != nullptr &&
+        p->getActiveAraRegionKey() == liveKey)
+      return p;
+
+  for (auto *p : registeredProcessors)
+    if (p != nullptr && p->getActiveAraRegionKey() == liveKey)
+      return p;
+
+  for (auto *p : registeredProcessors)
+    if (p != nullptr && p->hasAraRegionProject(liveKey))
+      return p;
+
+  return nullptr;
+}
+
+PitchNetAudioProcessor *
+PitchNetDocumentController::findProcessorForRegion(
+    const juce::ARAPlaybackRegion *region) const {
+  if (region != nullptr) {
+    if (auto *p = findProcessorForModificationKey(pitchnetRegionKey(*region)))
+      return p;
+  }
+  return getRegionCanvasProcessor();
 }
 
 void PitchNetDocumentController::ensureHeadlessPlaybackBinding() {
@@ -1795,7 +1856,31 @@ void PitchNetDocumentController::didEnableAudioSourceSamplesAccess(
   currentAudioSource = audioSource;
   currentDocument = document;
 
-  if (currentPlaybackRegion) {
+  bool notifiedAny = false;
+  auto procs = registeredProcessors;
+  for (auto *processor : procs) {
+    if (processor == nullptr || processor->getMainComponent() == nullptr)
+      continue;
+    const auto activeKey = processor->getActiveAraRegionKey();
+    if (activeKey.isEmpty())
+      continue;
+    for (auto *modification : audioSource->getAudioModifications()) {
+      if (modification == nullptr)
+        continue;
+      if (pitchnetModificationKey(*modification) != activeKey)
+        continue;
+      for (auto *region : modification->getPlaybackRegions<juce::ARAPlaybackRegion>()) {
+        if (region != nullptr) {
+          requestRegionCanvasAnalysis(region, processor);
+          notifiedAny = true;
+          break;
+        }
+      }
+      break;
+    }
+  }
+
+  if (!notifiedAny && currentPlaybackRegion) {
     if (auto *modification = currentPlaybackRegion->getAudioModification();
         modification != nullptr &&
         modification->getAudioSource() == audioSource) {
@@ -1805,10 +1890,12 @@ void PitchNetDocumentController::didEnableAudioSourceSamplesAccess(
 }
 
 void PitchNetDocumentController::requestRegionCanvasAnalysis(
-    juce::ARAPlaybackRegion *region) {
+    juce::ARAPlaybackRegion *region,
+    PitchNetAudioProcessor *targetProcessor) {
   if (hostEditing)
     return;
-  auto *processor = getRegionCanvasProcessor();
+  auto *processor = targetProcessor != nullptr ? targetProcessor
+                                               : findProcessorForRegion(region);
   if (region == nullptr || processor == nullptr ||
       processor->isAraCanvasWorkerRunning())
     return;
@@ -1994,7 +2081,7 @@ void PitchNetDocumentController::snapshotRegionState(
   // What used to follow - archive->archive and processed->processed copies -
   // was a re-filing from the live key to the archived key. With one keyless
   // slot per modification those would copy a slot onto itself.
-  auto *processor = getRegionCanvasProcessor();
+  auto *processor = findProcessorForRegion(&region);
   if (processor == nullptr)
     return;
 
@@ -2029,9 +2116,16 @@ void PitchNetDocumentController::willDeactivateAudioModificationForUndoHistory(
     return;
 
   if (auto *modification =
-          dynamic_cast<PitchNetAudioModification *>(audioModification))
-    if (auto *processor = getRegionCanvasProcessor())
-      processor->releaseAraModificationCanvas(modification);
+          dynamic_cast<PitchNetAudioModification *>(audioModification)) {
+    auto procs = registeredProcessors;
+    if (auto *fallback = getRegionCanvasProcessor();
+        fallback != nullptr &&
+        std::find(procs.begin(), procs.end(), fallback) == procs.end())
+      procs.push_back(fallback);
+    for (auto *processor : procs)
+      if (processor != nullptr)
+        processor->releaseAraModificationCanvas(modification);
+  }
 }
 
 void PitchNetDocumentController::willDestroyAudioModification(
@@ -2057,8 +2151,16 @@ void PitchNetDocumentController::willDestroyAudioModification(
                      }),
       currentPlaybackRegions.end());
 
-  if (auto *processor = getRegionCanvasProcessor())
-    processor->forgetAraModification(modification);
+  {
+    auto procs = registeredProcessors;
+    if (auto *fallback = getRegionCanvasProcessor();
+        fallback != nullptr &&
+        std::find(procs.begin(), procs.end(), fallback) == procs.end())
+      procs.push_back(fallback);
+    for (auto *processor : procs)
+      if (processor != nullptr)
+        processor->forgetAraModification(modification);
+  }
 }
 
 void PitchNetDocumentController::didAddPlaybackRegionToAudioModification(
@@ -2206,8 +2308,16 @@ void PitchNetDocumentController::willDestroyPlaybackRegion(
     previewState.previewedRegion.store(nullptr);
     currentPlaybackRegion = nullptr;
   }
-  if (auto *processor = getRegionCanvasProcessor())
-    processor->forgetAraPlaybackRegion(playbackRegion);
+  {
+    auto procs = registeredProcessors;
+    if (auto *fallback = getRegionCanvasProcessor();
+        fallback != nullptr &&
+        std::find(procs.begin(), procs.end(), fallback) == procs.end())
+      procs.push_back(fallback);
+    for (auto *processor : procs)
+      if (processor != nullptr)
+        processor->forgetAraPlaybackRegion(playbackRegion);
+  }
 
   // Edit state belongs to the audio modification, and this key is shared by
   // every region referencing it, so dropping it here destroyed the Project and
@@ -2767,7 +2877,9 @@ bool PitchNetDocumentController::doStoreObjectsToStream(
         };
         std::vector<RegionEntry> regionEntries;
 
-        auto *processor = getRegionCanvasProcessor();
+        auto *processor = findProcessorForModificationKey(liveKey);
+        if (processor == nullptr)
+          processor = getRegionCanvasProcessor();
         juce::MemoryBlock json;
 
         // The processor owns the live Project, so prefer serialising it at the

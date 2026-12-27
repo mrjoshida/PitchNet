@@ -16,7 +16,26 @@ struct InstanceMetadata
     juce::String trackName = "PitchNet";
     juce::String format = "Unknown";
     double sampleRate = 44100.0;
+    juce::String role = "primary";
+    bool araBound = false;
+    juce::StringArray araRoles;
+    bool hasEditor = false;
+    bool hasProject = false;
+    int noteCount = 0;
 };
+
+inline int countNonRestNotes(const Project* project)
+{
+    if (project == nullptr)
+        return 0;
+    int count = 0;
+    for (const auto& note : project->getNotes())
+    {
+        if (!note.isRest())
+            ++count;
+    }
+    return count;
+}
 
 inline bool parseStrictInt64(const juce::var& value, juce::int64& out)
 {
@@ -100,6 +119,15 @@ inline juce::var metadataToJson(const InstanceMetadata& meta)
     obj->setProperty("track_name", meta.trackName);
     obj->setProperty("format", meta.format);
     obj->setProperty("sample_rate", meta.sampleRate);
+    obj->setProperty("role", meta.role);
+    obj->setProperty("ara_bound", meta.araBound);
+    juce::Array<juce::var> rolesArray;
+    for (const auto& r : meta.araRoles)
+        rolesArray.add(r);
+    obj->setProperty("ara_roles", juce::var(rolesArray));
+    obj->setProperty("has_editor", meta.hasEditor);
+    obj->setProperty("has_project", meta.hasProject);
+    obj->setProperty("note_count", meta.noteCount);
     return juce::var(obj.release());
 }
 

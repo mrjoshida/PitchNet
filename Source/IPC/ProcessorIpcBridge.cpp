@@ -126,8 +126,19 @@ double ProcessorIpcBridge::getPlayheadSec() const
 int ProcessorIpcBridge::getRegionCount() const
 {
 #if JucePlugin_Enable_ARA
-    if (!processor.araRegions.empty())
-        return static_cast<int>(processor.araRegions.size());
+    int activeRegionCount = 0;
+    for (const auto& entry : processor.araRegions)
+    {
+        const bool isLiveOnCanvas =
+            (entry.first == processor.activeRegionKey &&
+             processor.canvasShowsActiveAraRegion &&
+             processor.mainComponent != nullptr &&
+             processor.mainComponent->getProject() != nullptr);
+        if (entry.second.project != nullptr || isLiveOnCanvas)
+            ++activeRegionCount;
+    }
+    if (activeRegionCount > 0)
+        return activeRegionCount;
 #endif
 
     if (auto* project = const_cast<ProcessorIpcBridge*>(this)->getActiveProject())
@@ -187,6 +198,80 @@ juce::String ProcessorIpcBridge::getActiveRegionKey() const
 #else
     return {};
 #endif
+}
+
+bool ProcessorIpcBridge::isAraBound() const
+{
+#if JucePlugin_Enable_ARA
+    return processor.isBoundToARA();
+#else
+    return false;
+#endif
+}
+
+juce::StringArray ProcessorIpcBridge::getAraRoles() const
+{
+    juce::StringArray roles;
+#if JucePlugin_Enable_ARA
+    if (processor.isPlaybackRenderer())
+        roles.add("playback");
+    if (processor.isEditorRenderer())
+        roles.add("editor_renderer");
+    if (processor.isEditorView())
+        roles.add("editor_view");
+#endif
+    return roles;
+}
+
+bool ProcessorIpcBridge::hasEditorOpen() const
+{
+    return processor.mainComponent != nullptr;
+}
+
+bool ProcessorIpcBridge::hasAnyHydratedProject() const
+{
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr || !mm->isThisTheMessageThread())
+        return false;
+
+    if (auto* active = const_cast<ProcessorIpcBridge*>(this)->getActiveProject();
+        active != nullptr && isActiveProjectHydratedForEditing())
+        return true;
+
+#if JucePlugin_Enable_ARA
+    for (const auto& entry : processor.araRegions)
+    {
+        if (entry.second.project == nullptr)
+            continue;
+        if (processor.araRegionProjectNeedsSourceHydration(entry.first))
+            continue;
+        const bool isHydrated = entry.second.project->isPolyphonic()
+            ? (entry.second.project->getPolyphonicTake() != nullptr)
+            : (entry.second.project->getAudioData().getNumFrames() > 0);
+        if (isHydrated)
+            return true;
+    }
+#endif
+    return false;
+}
+
+juce::String ProcessorIpcBridge::getInstanceRole() const
+{
+#if JucePlugin_Enable_ARA
+    if (processor.isBoundToARA() &&
+        !processor.isEditorView() &&
+        processor.mainComponent == nullptr &&
+        !hasAnyHydratedProject())
+    {
+        return "ara_playback_stub";
+    }
+#endif
+    return "primary";
+}
+
+bool ProcessorIpcBridge::shouldPublishDescriptor() const
+{
+    return getInstanceRole() != "ara_playback_stub";
 }
 
 Project* ProcessorIpcBridge::getProjectForRegionKey(const juce::String& regionKey)
@@ -436,7 +521,7 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
             return {false, {}, "ARA region is already analyzed; partial region re-analysis requires Spec 3."};
         }
 
-        processor.araDocumentController->requestRegionCanvasAnalysis(targetRegion);
+        processor.araDocumentController->requestRegionCanvasAnalysis(targetRegion, &processor);
         return {true, "ara_reanalysis_triggered", {}};
     }
 #endif

@@ -1,3 +1,10 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#endif
+
 #include "HttpControlBridge.h"
 
 #if !defined(_WIN32) && !defined(CPPHTTPLIB_USE_POLL)
@@ -11,6 +18,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <vector>
 #if JUCE_WINDOWS
 #include <process.h>
 #else
@@ -371,9 +379,12 @@ bool HttpControlBridge::start()
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     const bool onMessageThread = (mm != nullptr && mm->isThisTheMessageThread());
-    if (!writeDescriptorAtomic(captureMetadata(onMessageThread)))
+    if (host.shouldPublishDescriptor())
     {
-        DBG("PitchNet IPC: failed to write safe descriptor file at " + descriptorFile.getFullPathName());
+        if (!writeDescriptorAtomic(captureMetadata(onMessageThread)))
+        {
+            DBG("PitchNet IPC: failed to write safe descriptor file at " + descriptorFile.getFullPathName());
+        }
     }
     if (!onMessageThread)
         descriptorRefresher.trigger();
@@ -450,6 +461,12 @@ void HttpControlBridge::refreshDescriptor()
             return;
     }
 
+    if (!host.shouldPublishDescriptor())
+    {
+        removeDescriptorFile();
+        return;
+    }
+
     writeDescriptorAtomic(captureMetadata(true));
 }
 
@@ -480,7 +497,18 @@ InstanceMetadata HttpControlBridge::captureMetadata(bool allowHostProjectLookup)
     meta.sampleRate = host.getSampleRate();
     if (meta.sampleRate <= 0.0 || !std::isfinite(meta.sampleRate))
         meta.sampleRate = 44100.0;
-    juce::ignoreUnused(allowHostProjectLookup);
+    meta.role = host.getInstanceRole();
+    if (meta.role.isEmpty())
+        meta.role = "primary";
+    meta.araBound = host.isAraBound();
+    meta.araRoles = host.getAraRoles();
+    meta.hasEditor = host.hasEditorOpen();
+    if (allowHostProjectLookup)
+    {
+        auto* project = const_cast<IpcBridgeHost&>(host).getActiveProject();
+        meta.hasProject = (project != nullptr && host.isActiveProjectHydratedForEditing());
+        meta.noteCount = countNonRestNotes(project);
+    }
     return meta;
 }
 
@@ -488,14 +516,18 @@ bool HttpControlBridge::writeDescriptorAtomic(const InstanceMetadata& meta)
 {
     std::lock_guard<std::mutex> fileLock(descriptorFileMutex);
     const auto jsonText = (juce::JSON::toString(metadataToJson(meta), false) + "\n").toStdString();
+    if (jsonText == lastWrittenDescriptorJson && descriptorFile.existsAsFile())
+        return true;
+
     const auto seq = tmpFileSeq.fetch_add(1) + 1;
     const auto tmpFile = instancesDir.getChildFile(uuid + "." + juce::String(seq) + ".tmp");
 
+    bool ok = false;
 #if !JUCE_WINDOWS
     if (!ensureSafePosixDirectory(instancesDir))
         return false;
 
-    return writeTextFilePosixNoFollow(
+    ok = writeTextFilePosixNoFollow(
         tmpFile.getFullPathName().toStdString(),
         descriptorFile.getFullPathName().toStdString(),
         jsonText);
@@ -507,19 +539,26 @@ bool HttpControlBridge::writeDescriptorAtomic(const InstanceMetadata& meta)
     if (tmpFile.replaceWithText(juceText, false, false, "\n"))
     {
         if (tmpFile.moveFileTo(descriptorFile))
-            return true;
-        const bool ok = descriptorFile.replaceWithText(juceText, false, false, "\n");
-        tmpFile.deleteFile();
-        return ok;
+        {
+            ok = true;
+        }
+        else
+        {
+            ok = descriptorFile.replaceWithText(juceText, false, false, "\n");
+            tmpFile.deleteFile();
+        }
     }
-    return false;
 #endif
+    if (ok)
+        lastWrittenDescriptorJson = jsonText;
+    return ok;
 }
 
 void HttpControlBridge::removeDescriptorFile()
 {
     std::lock_guard<std::mutex> fileLock(descriptorFileMutex);
     descriptorFile.deleteFile();
+    lastWrittenDescriptorJson.clear();
 }
 
 EditContext HttpControlBridge::makeEditContext(const std::shared_ptr<SharedState>& state)

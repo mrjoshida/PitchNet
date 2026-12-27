@@ -499,7 +499,10 @@ target_link_libraries(pitchnet_ipc PUBLIC
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags)
 target_compile_features(pitchnet_ipc PUBLIC cxx_std_17)
-if(NOT WIN32)
+if(WIN32)
+    target_compile_definitions(pitchnet_ipc PUBLIC WIN32_LEAN_AND_MEAN)
+    target_link_libraries(pitchnet_ipc PUBLIC ws2_32)
+else()
     target_compile_definitions(pitchnet_ipc PUBLIC CPPHTTPLIB_USE_POLL)
 endif()
 
@@ -525,8 +528,8 @@ target_link_libraries(PitchNet PRIVATE
     juce::juce_recommended_warning_flags)
 
 target_link_libraries(PitchNetPlugin PRIVATE
-    pitchnet_ui
     pitchnet_ipc
+    pitchnet_ui
     pitchnet_core
     juce::juce_gui_basics
     juce::juce_gui_extra

@@ -1918,6 +1918,8 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
           publishPersistentProjectSnapshot(*araAnalysisProjectSnapshot);
           bindRealtimeProcessorHeadless();
         }
+        if (ipcBridge)
+          ipcBridge->refreshDescriptorAsync();
       },
       std::move(captureOptions));
 }
@@ -2321,6 +2323,8 @@ void PitchNetAudioProcessor::updateProjectStateFromEditor(
     }
   }
 #endif
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 #if JucePlugin_Enable_ARA
@@ -2796,6 +2800,8 @@ void PitchNetAudioProcessor::setMainComponent(IMainView *mc) {
       realtimeProcessor.setProject(nullptr);
     }
   }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 juce::AudioProcessorEditor *PitchNetAudioProcessor::createEditor() {
@@ -3212,6 +3218,8 @@ void PitchNetAudioProcessor::setActiveAraRegion(
         updateActiveAraRegionProperties(region);
       }
       bindAraUndoManager(araRegions[key].ensureUndoManager());
+      if (ipcBridge)
+        ipcBridge->refreshDescriptorAsync();
       return;
     }
   }
@@ -3304,9 +3312,11 @@ void PitchNetAudioProcessor::setActiveAraRegion(
       mainComponent->showAnalysisProgress(0.0);
       // requestRegionCanvasAnalysis() hydrates restored state when possible,
       // otherwise it starts analysis. It may have to wait for sample access.
-      araDocumentController->requestRegionCanvasAnalysis(region);
+      araDocumentController->requestRegionCanvasAnalysis(region, this);
     }
   }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 std::pair<double, double>
@@ -3493,7 +3503,7 @@ void PitchNetAudioProcessor::updateAraTrackAnalysisQueue(
   trackAnalysisAttempted.insert(pitchnetRegionKey(*next));
   mainComponent->showAnalysisProgress((double)trackAnalysisFinished /
                                       std::max(1, trackAnalysisTotal));
-  araDocumentController->requestRegionCanvasAnalysis(next);
+  araDocumentController->requestRegionCanvasAnalysis(next, this);
   if (!isAraCanvasWorkerRunning()) {
     ++trackAnalysisFinished; // A read failure must not stall the entire queue.
     if (!hasAraRegionProject(pitchnetRegionKey(*next))) {
@@ -3708,7 +3718,7 @@ void PitchNetAudioProcessor::changeAraTrackAnalysisMode(const AnalysisModeState 
     return;
   auto *current = araDocumentController->getCurrentPlaybackRegion();
   if (current != nullptr && current->getRegionSequence() == sequence)
-    araDocumentController->requestRegionCanvasAnalysis(current);
+    araDocumentController->requestRegionCanvasAnalysis(current, this);
 }
 
 bool PitchNetAudioProcessor::activeAraTrackHasEdits() {
@@ -3921,6 +3931,8 @@ void PitchNetAudioProcessor::startAraRegionAnalysis(
         if (mainComponent && !trackAnalysisRunning &&
             (regionKey == activeRegionKey || completedPendingRegion))
           mainComponent->hideAnalysisProgress();
+        if (ipcBridge)
+          ipcBridge->refreshDescriptorAsync();
       },
       std::move(options));
 }
@@ -3947,6 +3959,8 @@ void PitchNetAudioProcessor::releaseAraModificationCanvas(
   activeRegionKey.clear();
   activeRegionSelector.clear();
   canvasShowsActiveAraRegion = false;
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 // The host is destroying the selected region. Its selector would outlive it,
@@ -3999,6 +4013,8 @@ void PitchNetAudioProcessor::forgetAraModification(
       it->second.undoManager->clear();
     araRegions.erase(it);
   }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 bool PitchNetAudioProcessor::serializeAraRegionProject(
@@ -4173,6 +4189,8 @@ bool PitchNetAudioProcessor::hydrateAraRegionProject(
     pendingRegionCanvasAnalysisKey.clear();
     regionCanvasAnalysisPending.store(false);
   }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
   return true;
 }
 
@@ -4456,7 +4474,7 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
           pendingRegionCanvasAnalysisKey = liveKey;
           regionCanvasAnalysisPending.store(true);
           araDocumentController->setCurrentPlaybackRegion(region);
-          araDocumentController->requestRegionCanvasAnalysis(region);
+          araDocumentController->requestRegionCanvasAnalysis(region, this);
           break;
         }
       }
@@ -4478,6 +4496,8 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
       const auto span = activeRegionSpanInModificationTime();
       mainComponent->focusTimelineRange(span.first, span.second);
     }
+    if (ipcBridge)
+      ipcBridge->refreshDescriptorAsync();
   };
 
   auto project = std::make_unique<Project>();
@@ -4516,12 +4536,15 @@ void PitchNetAudioProcessor::adoptMacroParameters(Project &project) {
 
 void PitchNetAudioProcessor::setAraDocumentController(
     PitchNetDocumentController *dc) {
-  if (araDocumentController != nullptr && araDocumentController != dc)
+  if (araDocumentController != nullptr && araDocumentController != dc) {
+    araDocumentController->unregisterProcessor(this);
     araDocumentController->releaseOwningProcessor(this);
+  }
 
   araDocumentController = dc;
   refreshOriginalPlayback();
   if (dc) {
+    dc->registerProcessor(this);
     dc->setOwningProcessor(this);
     dc->setRealtimeProcessor(&realtimeProcessor);
     if (araAnalysisProjectSnapshot)
@@ -4567,6 +4590,8 @@ void PitchNetAudioProcessor::ensureHeadlessAraBinding() {
 void PitchNetAudioProcessor::didBindToARA() noexcept {
   juce::AudioProcessorARAExtension::didBindToARA();
   ensureHeadlessAraBinding();
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
@@ -4598,6 +4623,7 @@ PitchNetAudioProcessor::~PitchNetAudioProcessor() {
   if (araDocumentController) {
     araDocumentController->releaseEditorProcessor(this);
     araDocumentController->releaseOwningProcessor(this);
+    araDocumentController->unregisterProcessor(this);
   }
 }
 #else

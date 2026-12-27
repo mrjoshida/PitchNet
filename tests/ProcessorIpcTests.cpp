@@ -70,7 +70,11 @@ int main()
     const auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
                              .getChildFile("pitchnet_proc_ipc_test_" + juce::Uuid().toDashedString());
     tempDir.createDirectory();
+#if JUCE_WINDOWS
+    ::_putenv_s("PITCHNET_IPC_DIR", tempDir.getFullPathName().toRawUTF8());
+#else
     ::setenv("PITCHNET_IPC_DIR", tempDir.getFullPathName().toRawUTF8(), 1);
+#endif
 
     juce::ScopedJuceInitialiser_GUI juceInit;
 
@@ -84,18 +88,52 @@ int main()
         props.name = "Lead Vox Real";
         processor.updateTrackProperties(props);
 
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+
+        const auto filesBefore = tempDir.findChildFiles(juce::File::findFiles, false, "*.json");
+        CHECK(filesBefore.size() == 1);
+        descriptorFile = filesBefore.getReference(0);
+        const auto descBefore = parseJson(descriptorFile.loadFileAsString().toStdString());
+        port = static_cast<int>(descBefore.getProperty("port", 0));
+        CHECK(port > 0);
+        CHECK(descBefore.getProperty("track_name", "").toString() == "Lead Vox Real");
+        CHECK(descBefore.getProperty("role", "").toString() == "primary");
+        CHECK(static_cast<bool>(descBefore.getProperty("has_project", true)) == false);
+        CHECK(static_cast<int>(descBefore.getProperty("note_count", -1)) == 0);
+
+        {
+            std::atomic<bool> preDone{false};
+            std::atomic<bool> preOk{false};
+            std::thread preThread([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                auto r = cli.Get("/state");
+                if (r != nullptr && r->status == 200)
+                {
+                    const auto s = parseJson(r->body);
+                    preOk.store(
+                        static_cast<int>(s.getProperty("region_count", -1)) == 0 &&
+                        static_cast<bool>(s.getProperty("has_project", true)) == false &&
+                        static_cast<int>(s.getProperty("note_count", -1)) == 0 &&
+                        s.getProperty("role", "").toString() == "primary");
+                }
+                preDone.store(true);
+            });
+            while (!preDone.load())
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            preThread.join();
+            CHECK(preOk.load());
+        }
+
         auto synthetic = makeSyntheticProject();
         processor.updateProjectStateFromEditor(synthetic);
 
         juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
 
-        const auto files = tempDir.findChildFiles(juce::File::findFiles, false, "*.json");
-        CHECK(files.size() == 1);
-        descriptorFile = files.getReference(0);
         const auto desc = parseJson(descriptorFile.loadFileAsString().toStdString());
-        port = static_cast<int>(desc.getProperty("port", 0));
-        CHECK(port > 0);
-        CHECK(desc.getProperty("track_name", "").toString() == "Lead Vox Real");
+        CHECK(static_cast<bool>(desc.getProperty("has_project", false)) == true);
+        CHECK(static_cast<int>(desc.getProperty("note_count", 0)) == 3);
 
         // Stress concurrent updateTrackProperties + prepareToPlay from worker thread alongside real HTTP mutations.
         std::atomic<bool> done{false};
@@ -167,6 +205,52 @@ int main()
                 const auto splitParsed = parseJson(splitNotesRes->body);
                 CHECK(splitParsed.getArray()->size() == 4);
 
+                // Headless undo & redo round-trip test via PitchNetAudioProcessor's UndoManager
+                auto* um = processor.getUndoManager();
+                CHECK(um != nullptr && um->canUndo());
+                auto undoAndGetCount = [&]() -> int {
+                    std::atomic<bool> doneUndo{false};
+                    juce::MessageManager::callAsync([&]() {
+                        um->undo();
+                        doneUndo.store(true);
+                    });
+                    while (!doneUndo.load())
+                        std::this_thread::yield();
+                    auto r = cli.Get("/notes");
+                    CHECK(r != nullptr && r->status == 200);
+                    return parseJson(r->body).getArray()->size();
+                };
+                auto redoAndGetCount = [&]() -> int {
+                    std::atomic<bool> doneRedo{false};
+                    juce::MessageManager::callAsync([&]() {
+                        um->redo();
+                        doneRedo.store(true);
+                    });
+                    while (!doneRedo.load())
+                        std::this_thread::yield();
+                    auto r = cli.Get("/notes");
+                    CHECK(r != nullptr && r->status == 200);
+                    return parseJson(r->body).getArray()->size();
+                };
+
+                // Undo split -> back to 3 notes
+                CHECK(undoAndGetCount() == 3);
+                // Undo quantize + edit -> back to original midi/drift of note 0
+                CHECK(undoAndGetCount() == 3);
+                CHECK(undoAndGetCount() == 3);
+                auto revertedRes = cli.Get("/notes");
+                const auto revertedParsed = parseJson(revertedRes->body);
+                CHECK(std::abs(static_cast<double>(revertedParsed.getArray()->getReference(0).getProperty("pitch_drift", 0.0)) - 1.0) < 0.02);
+                const auto origMidi = static_cast<int>(revertedParsed.getArray()->getReference(0).getProperty("midi_note", 0));
+                CHECK(origMidi == 67);
+
+                // Redo edit -> midi shifted +2 (69), drift 0.5
+                CHECK(redoAndGetCount() == 3);
+                auto redoneRes = cli.Get("/notes");
+                const auto redoneParsed = parseJson(redoneRes->body);
+                CHECK(static_cast<int>(redoneParsed.getArray()->getReference(0).getProperty("midi_note", 0)) == 69);
+                CHECK(std::abs(static_cast<double>(redoneParsed.getArray()->getReference(0).getProperty("pitch_drift", 0.0)) - 0.5) < 0.02);
+
                 ok.store(true);
             }
             catch (const std::exception& e)
@@ -215,6 +299,140 @@ int main()
         CHECK(unhydOk.load());
         const auto* preserved = processor.projectForPersistentState();
         CHECK(preserved != nullptr && preserved->getAudioData().f0.size() == savedF0Size);
+
+        // Editor-open and headless-then-open undo/redo verification with real PitchNetAudioProcessorEditor.
+        auto hydratedForEditor = makeSyntheticProject();
+        processor.updateProjectStateFromEditor(hydratedForEditor);
+        processor.getUndoManager()->clear();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(40);
+
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+            CHECK(editor != nullptr);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+
+            const auto descOpen = parseJson(descriptorFile.loadFileAsString().toStdString());
+            CHECK(static_cast<bool>(descOpen.getProperty("has_editor", false)) == true);
+            CHECK(static_cast<bool>(descOpen.getProperty("has_project", false)) == true);
+
+            // Capture actual note ID 0 from /notes (Note::nextId is monotonic across projects).
+            std::atomic<bool> edDone{false};
+            std::atomic<bool> edOk{false};
+            std::string edErr;
+            std::thread edThread([&]() {
+                try
+                {
+                    httplib::Client cli("127.0.0.1", port);
+                    cli.set_connection_timeout(5, 0);
+                    cli.set_read_timeout(5, 0);
+
+                    auto n0 = cli.Get("/notes");
+                    CHECK(n0 != nullptr && n0->status == 200);
+                    const auto arr0 = parseJson(n0->body);
+                    const auto id0 = static_cast<juce::int64>(arr0.getArray()->getReference(0).getProperty("id", 0));
+                    const auto baseMidi = static_cast<int>(arr0.getArray()->getReference(0).getProperty("midi_note", 0));
+                    CHECK(baseMidi == 67);
+
+                    auto e1 = cli.Post(
+                        "/notes/edit",
+                        "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(id0) + "],\"value\":2.0}]}",
+                        "application/json");
+                    CHECK(e1 != nullptr && e1->status == 200);
+                    auto n1 = cli.Get("/notes");
+                    CHECK(static_cast<int>(parseJson(n1->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 69);
+
+                    auto runUm = [&](bool isRedo) {
+                        std::atomic<bool> flag{false};
+                        juce::MessageManager::callAsync([&]() {
+                            if (isRedo)
+                                processor.getUndoManager()->redo();
+                            else
+                                processor.getUndoManager()->undo();
+                            flag.store(true);
+                        });
+                        while (!flag.load())
+                            std::this_thread::yield();
+                    };
+
+                    runUm(false);
+                    auto nUndo = cli.Get("/notes");
+                    CHECK(static_cast<int>(parseJson(nUndo->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 67);
+
+                    runUm(true);
+                    auto nRedo = cli.Get("/notes");
+                    CHECK(static_cast<int>(parseJson(nRedo->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 69);
+
+                    edOk.store(true);
+                }
+                catch (const std::exception& e)
+                {
+                    edErr = e.what();
+                }
+                edDone.store(true);
+            });
+            while (!edDone.load())
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            edThread.join();
+            if (!edErr.empty())
+                std::cerr << "Editor-open IPC test error: " << edErr << "\n";
+            CHECK(edOk.load());
+
+            // Close editor -> headless edit +3.0st -> reopen editor -> undo reverts to 69
+            editor.reset();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+            const auto descClosed = parseJson(descriptorFile.loadFileAsString().toStdString());
+            CHECK(static_cast<bool>(descClosed.getProperty("has_editor", true)) == false);
+            CHECK(static_cast<bool>(descClosed.getProperty("has_project", false)) == true);
+
+            std::atomic<bool> hlDone{false};
+            std::atomic<bool> hlOk{false};
+            std::thread hlThread([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                auto n0 = cli.Get("/notes");
+                const auto id0 = static_cast<juce::int64>(parseJson(n0->body).getArray()->getReference(0).getProperty("id", 0));
+                auto e2 = cli.Post(
+                    "/notes/edit",
+                    "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(id0) + "],\"value\":3.0}]}",
+                    "application/json");
+                auto nAfter = cli.Get("/notes");
+                hlOk.store(e2 != nullptr && e2->status == 200 &&
+                           nAfter != nullptr && nAfter->status == 200 &&
+                           static_cast<int>(parseJson(nAfter->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 72);
+                hlDone.store(true);
+            });
+            while (!hlDone.load())
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            hlThread.join();
+            CHECK(hlOk.load());
+
+            editor.reset(processor.createEditor());
+            CHECK(editor != nullptr);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+
+            processor.getUndoManager()->undo();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
+
+            std::atomic<bool> verifyDone{false};
+            std::atomic<bool> verifyOk{false};
+            std::thread verifyThread([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                auto nReverted = cli.Get("/notes");
+                verifyOk.store(nReverted != nullptr && nReverted->status == 200 &&
+                               static_cast<int>(parseJson(nReverted->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 69);
+                verifyDone.store(true);
+            });
+            while (!verifyDone.load())
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            verifyThread.join();
+            CHECK(verifyOk.load());
+
+            editor.reset();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
+        }
 
         juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
     }

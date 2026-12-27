@@ -87,6 +87,11 @@ public:
     bool isInteractiveDragActive() const override { return dragActive; }
     bool isActiveProjectHydratedForEditing() const override { return hydrated; }
     juce::String getActiveRegionKey() const override { return regionKey; }
+    bool shouldPublishDescriptor() const override { return publishDescriptor; }
+    juce::String getInstanceRole() const override { return instanceRole; }
+    bool isAraBound() const override { return araBound; }
+    juce::StringArray getAraRoles() const override { return araRoles; }
+    bool hasEditorOpen() const override { return editorOpen; }
 
     Project* getActiveProject() override { return project.get(); }
     PitchUndoManager* getActiveUndoManager() override { return &undoManager; }
@@ -115,6 +120,11 @@ public:
     bool dragActive = false;
     bool hydrated = true;
     juce::String regionKey;
+    bool publishDescriptor = true;
+    juce::String instanceRole = "primary";
+    bool araBound = false;
+    juce::StringArray araRoles;
+    bool editorOpen = false;
     std::unique_ptr<Project> project;
     PitchUndoManager undoManager{100};
     int editNotifications = 0;
@@ -150,11 +160,17 @@ void invokeOnMessageThread(std::function<void()> fn)
     cv.wait(lk, [&]() { return done; });
 }
 
-void runServeFixtureMode(const juce::File& instancesDir)
+void runServeFixtureMode(const juce::File& instancesDir, bool withStub)
 {
     MockBridgeHost leadHost("Lead Vox", 48000.0);
     leadHost.project = std::make_unique<Project>();
     populateTestProject(*leadHost.project, {67.22f, 69.15f, 71.0f, 72.0f});
+
+    MockBridgeHost stubHost("Lead Vox", 48000.0);
+    stubHost.instanceRole = "ara_playback_stub";
+    stubHost.araBound = true;
+    stubHost.araRoles.add("playback");
+    stubHost.publishDescriptor = true; // Simulate legacy pre-suppression descriptor on disk.
 
     MockBridgeHost harmHost("Harmony High", 48000.0);
     harmHost.project = std::make_unique<Project>();
@@ -174,10 +190,13 @@ void runServeFixtureMode(const juce::File& instancesDir)
     pentHost.project->setProjectKey(0, ScaleMode::MajorPentatonic);
 
     pitchnet::ipc::HttpControlBridge leadBridge(leadHost, instancesDir);
+    pitchnet::ipc::HttpControlBridge stubBridge(stubHost, instancesDir);
     pitchnet::ipc::HttpControlBridge harmBridge(harmHost, instancesDir);
     pitchnet::ipc::HttpControlBridge breathBridge(breathHost, instancesDir);
     pitchnet::ipc::HttpControlBridge pentBridge(pentHost, instancesDir);
     CHECK(leadBridge.start());
+    if (withStub)
+        CHECK(stubBridge.start());
     CHECK(harmBridge.start());
     CHECK(breathBridge.start());
     CHECK(pentBridge.start());
@@ -197,6 +216,8 @@ void runServeFixtureMode(const juce::File& instancesDir)
     stopper.join();
 
     leadBridge.stop();
+    if (withStub)
+        stubBridge.stop();
     harmBridge.stop();
     breathBridge.stop();
     pentBridge.stop();
@@ -237,6 +258,12 @@ void runAutomatedSuite()
                 CHECK(desc.getProperty("track_name", "").toString() == "Lead Vox");
                 CHECK(desc.getProperty("format", "").toString() == "VST3");
                 CHECK(std::abs(static_cast<double>(desc.getProperty("sample_rate", 0.0)) - 48000.0) < 0.01);
+                CHECK(desc.getProperty("role", "").toString() == "primary");
+                CHECK(static_cast<bool>(desc.getProperty("ara_bound", true)) == false);
+                CHECK(desc.getProperty("ara_roles", juce::var()).isArray());
+                CHECK(static_cast<bool>(desc.getProperty("has_editor", true)) == false);
+                CHECK(static_cast<bool>(desc.getProperty("has_project", false)) == true);
+                CHECK(static_cast<int>(desc.getProperty("note_count", 0)) == 4);
             }
 
             httplib::Client cli("127.0.0.1", port);
@@ -824,6 +851,65 @@ void runAutomatedSuite()
         CHECK(!descriptorFile.existsAsFile());
     }
 
+    // 16b. Descriptor suppression toggle (ARA playback stub true -> false -> true)
+    {
+        CHECK(bridge->start());
+        const int restartedPort = bridge->getPort();
+        CHECK(restartedPort > 0);
+        host.araBound = true;
+        host.araRoles = juce::StringArray{"playback"};
+        host.instanceRole = "ara_playback_stub";
+        host.publishDescriptor = false;
+        bridge->refreshDescriptor();
+        CHECK(!descriptorFile.existsAsFile());
+        CHECK(bridge->isRunning());
+
+        host.instanceRole = "primary";
+        host.araRoles = juce::StringArray{"playback", "editor_view"};
+        host.editorOpen = true;
+        host.publishDescriptor = true;
+        bridge->refreshDescriptor();
+        CHECK(descriptorFile.existsAsFile());
+
+        const auto updated = parseJsonOrFail(descriptorFile.loadFileAsString().toStdString());
+        CHECK(updated.getProperty("role", "").toString() == "primary");
+        CHECK(static_cast<bool>(updated.getProperty("ara_bound", false)) == true);
+        CHECK(static_cast<bool>(updated.getProperty("has_editor", false)) == true);
+        const auto* rolesArr = updated.getProperty("ara_roles", juce::var()).getArray();
+        CHECK(rolesArr != nullptr && rolesArr->size() == 2);
+
+        // Verify /state exposes the same additive fields
+        std::atomic<bool> stateDone{false};
+        std::atomic<bool> stateOk{false};
+        std::thread stateThread([&]() {
+            httplib::Client cli("127.0.0.1", restartedPort);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(5, 0);
+            auto r = cli.Get("/state");
+            if (r != nullptr && r->status == 200)
+            {
+                const auto s = parseJsonOrFail(r->body);
+                stateOk.store(
+                    s.getProperty("role", "").toString() == "primary" &&
+                    static_cast<bool>(s.getProperty("ara_bound", false)) == true &&
+                    static_cast<bool>(s.getProperty("has_editor", false)) == true &&
+                    static_cast<bool>(s.getProperty("has_project", false)) == true &&
+                    static_cast<int>(s.getProperty("note_count", 0)) == 1 &&
+                    s.getProperty("ara_roles", juce::var()).getArray() != nullptr &&
+                    s.getProperty("ara_roles", juce::var()).getArray()->size() == 2);
+            }
+            stateDone.store(true);
+        });
+        while (!stateDone.load())
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        stateThread.join();
+        CHECK(stateOk.load());
+
+        host.araBound = false;
+        host.araRoles.clear();
+        host.editorOpen = false;
+    }
+
     bridge.reset();
     CHECK(!descriptorFile.existsAsFile());
 
@@ -853,10 +939,17 @@ int main(int argc, char** argv)
 
     if (argc >= 2 && std::string(argv[1]) == "--serve")
     {
-        juce::File dir = (argc >= 3)
-            ? juce::File(juce::String::fromUTF8(argv[2]))
-            : pitchnet::ipc::getDefaultInstancesDir();
-        runServeFixtureMode(dir);
+        bool withStub = false;
+        juce::File dir = pitchnet::ipc::getDefaultInstancesDir();
+        for (int i = 2; i < argc; ++i)
+        {
+            const std::string arg(argv[i]);
+            if (arg == "--with-stub")
+                withStub = true;
+            else
+                dir = juce::File(juce::String::fromUTF8(arg.c_str()));
+        }
+        runServeFixtureMode(dir, withStub);
         return 0;
     }
 

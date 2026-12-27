@@ -33,6 +33,11 @@ public:
     virtual bool isInteractiveDragActive() const { return false; }
     virtual bool isActiveProjectHydratedForEditing() const { return true; }
     virtual juce::String getActiveRegionKey() const { return {}; }
+    virtual bool shouldPublishDescriptor() const { return true; }
+    virtual juce::String getInstanceRole() const { return "primary"; }
+    virtual bool isAraBound() const { return false; }
+    virtual juce::StringArray getAraRoles() const { return {}; }
+    virtual bool hasEditorOpen() const { return false; }
 
     virtual Project* getActiveProject() = 0;
     virtual Project* getProjectForRegionKey(const juce::String& regionKey)

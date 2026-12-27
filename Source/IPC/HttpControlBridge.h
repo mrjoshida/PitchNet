@@ -87,6 +87,7 @@ private:
     std::atomic<int> boundPort{0};
     std::atomic<std::uint64_t> tmpFileSeq{0};
     std::mutex descriptorFileMutex;
+    std::string lastWrittenDescriptorJson;
     std::mutex statePtrMutex;
     std::shared_ptr<SharedState> sharedState = std::make_shared<SharedState>();
     DescriptorRefresher descriptorRefresher{*this};

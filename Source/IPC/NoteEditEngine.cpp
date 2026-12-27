@@ -657,6 +657,15 @@ juce::var NoteEditEngine::buildStateJson(const IpcBridgeHost& host, const Projec
     obj->setProperty("bpm", bpm);
     obj->setProperty("playhead_sec", normalizeZero(host.getPlayheadSec()));
     obj->setProperty("region_count", host.getRegionCount());
+    obj->setProperty("role", host.getInstanceRole());
+    obj->setProperty("ara_bound", host.isAraBound());
+    juce::Array<juce::var> rolesArray;
+    for (const auto& r : host.getAraRoles())
+        rolesArray.add(r);
+    obj->setProperty("ara_roles", juce::var(rolesArray));
+    obj->setProperty("has_editor", host.hasEditorOpen());
+    obj->setProperty("has_project", project != nullptr && host.isActiveProjectHydratedForEditing());
+    obj->setProperty("note_count", countNonRestNotes(project));
     return juce::var(obj.release());
 }
 
@@ -707,9 +716,6 @@ EngineResult NoteEditEngine::applyEditBatch(
     auto* rootObj = requestJson.getDynamicObject();
     if (rootObj == nullptr)
         return {400, makeErrorJson("Request body must be a JSON object.")};
-
-    if (context.isInteractiveDragActive)
-        return {409, makeErrorJson("Cannot quantize notes while an interactive UI drag or modal preview is active.")};
 
     const auto& opsVar = rootObj->getProperty("ops");
     const auto* opsArr = opsVar.getArray();
