@@ -887,6 +887,37 @@ void round8PrepareRaceGenZeroAndMaxRegionCap()
         CHECK(mgr.getDroppedBlockCount() == dropsBefore + 1);
         CHECK(mgr.getRegionCount() == 4096);
     }
+
+    // M5: prepare() lowering maxCaptureSeconds across a rate change enforces the new budget;
+    // syncProcessedAudioFromProject() does not bump contentRevision when audio is unchanged.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(48000.0, 1, 64, 10, 1.0));
+        CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(1, 48000, 0.2f), 48000.0, false));
+        CHECK(mgr.ingestRegionAudio(96000, makeConstantBlock(1, 48000, 0.3f), 48000.0, false));
+        CHECK(mgr.prepare(44100.0, 1, 64, 1, 1.0));
+        juce::MemoryBlock blob;
+        {
+            juce::MemoryOutputStream out(blob, false);
+            CHECK(mgr.serializeRegions(out));
+        }
+        pitchnet::capture::MultiRegionCaptureManager reloaded;
+        reloaded.prepare(44100.0, 1, 64, 1, 1.0);
+        {
+            juce::MemoryInputStream in(blob, false);
+            CHECK(reloaded.deserializeRegions(in));
+        }
+        CHECK(reloaded.getRegionCount() == 1);
+
+        Project proj;
+        auto& audio = proj.getAudioData();
+        audio.sampleRate = 44100;
+        audio.waveform = makeConstantBlock(1, 44100, 0.5f);
+        reloaded.syncProcessedAudioFromProject(proj);
+        const auto rev1 = reloaded.getContentRevision();
+        reloaded.syncProcessedAudioFromProject(proj);
+        CHECK(reloaded.getContentRevision() == rev1);
+    }
 }
 
 } // namespace

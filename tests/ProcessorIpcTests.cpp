@@ -1324,8 +1324,23 @@ int main()
             int h2Status = 0;
             juce::String h2Mode;
             postCapture(offset14h, offset14h + 2048, h2Status, h2Mode);
-            CHECK(h2Status == 200 && h2Mode == "reanalysis_triggered");
+            CHECK(h2Status == 409);
             juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+        }
+
+        // H3: headless superseding reanalyze/cancel preserves the prior analyzed project snapshot.
+        {
+            auto h3Proc = std::make_unique<PitchNetAudioProcessor>();
+            h3Proc->prepareToPlay(44100.0, 512);
+            auto h3Proj = makeSyntheticProject();
+            h3Proc->updateProjectStateFromEditor(h3Proj);
+            CHECK(h3Proc->projectForPersistentState() != nullptr);
+            CHECK(h3Proc->projectForPersistentState()->getNotes().size() == 3);
+            h3Proc->reanalyzeCapturedTimeline(h3Proj.getAnalysisMode());
+            h3Proc->reanalyzeCapturedTimeline(h3Proj.getAnalysisMode());
+            // Immediately after superseding, previous snapshot must still be intact.
+            CHECK(h3Proc->projectForPersistentState() != nullptr);
+            CHECK(h3Proc->projectForPersistentState()->getNotes().size() == 3);
         }
 
         // Real negative pre-roll (-256) oversized block crossing sample 0 (M5 regression).

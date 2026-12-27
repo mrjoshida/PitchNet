@@ -648,6 +648,21 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
     if (processor.multiRegionCapture &&
         processor.multiRegionCapture->hasRegionIntersecting(capStart, capEnd))
     {
+        constexpr double kMaxContiguousAnalysisSamples = 86400000.0; // ~30 min @ 48 kHz
+        bool anyWithinCeiling = false;
+        for (const auto& snap : processor.multiRegionCapture->getRegionSnapshots())
+        {
+            if (snap.startSample < capEnd && snap.endSample > capStart &&
+                std::isfinite(snap.endSeconds) &&
+                snap.endSeconds * static_cast<double>(SAMPLE_RATE) <= kMaxContiguousAnalysisSamples)
+            {
+                anyWithinCeiling = true;
+                break;
+            }
+        }
+        if (!anyWithinCeiling)
+            return {false, {}, "Requested region exceeds the 30-minute contiguous analysis ceiling."};
+
         processor.multiRegionCapture->markRangeDirty(capStart, capEnd);
         processor.enqueueDirtyCaptureRegions(0.0);
         processor.pumpDirtyCaptureRegionQueue();
@@ -664,9 +679,12 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
             const int rate = audioData.sampleRate > 0
                 ? audioData.sampleRate
                 : static_cast<int>(std::lround(std::max(1.0, hostRate)));
-            const auto& recorded = audioData.originalWaveform.getNumSamples() > 0
-                ? audioData.originalWaveform
-                : audioData.waveform;
+            const auto take = project->getPolyphonicTake();
+            const auto& recorded = (take != nullptr && take->source.getNumSamples() > 0)
+                ? take->source
+                : (audioData.originalWaveform.getNumSamples() > 0
+                    ? audioData.originalWaveform
+                    : audioData.waveform);
 
             if (recorded.getNumSamples() > 0 && rate > 0)
             {

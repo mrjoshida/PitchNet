@@ -424,7 +424,9 @@ private:
    *  deactivated the plug-in instead of sending a transport-stopped block. */
   bool finalizeCaptureForHostStop(bool deferAnalysis = false,
                                   bool *outTargeted = nullptr);
-  /** Audio thread: notify the message thread that a capture finalized. */
+  /** Audio thread: flag that a capture finalized without logging or posting messages. */
+  void dispatchFinalizedCaptureFromAudioThread(bool targetedRange) noexcept;
+  /** Non-audio thread: notify the message thread that a capture finalized. */
   void dispatchFinalizedCapture(bool targetedRange);
 
   // ---- Captured-but-not-yet-analyzed take (issue #19) ----------------------
@@ -570,7 +572,7 @@ private:
   std::uintptr_t araAnalysisSourceKey = 0;
   std::atomic<bool> araAnalysisLoading{false};
   bool araAnalysisReady = false;
-  double araAnalysisTimelineOffsetSeconds = 0.0;
+  std::atomic<double> araAnalysisTimelineOffsetSeconds{0.0};
   std::unique_ptr<Project> araAnalysisProjectSnapshot;
   // Built on demand from araAnalysisProjectSnapshot. Serialising a
   // multi-minute take to JSON text costs tens of MB of string work, and
@@ -723,10 +725,11 @@ private:
     bool replaceWholeProject = false;
     std::uint64_t reanalyzeBatchId = 0;
   };
-  struct ActiveReanalyzeBatch {
-    std::uint64_t batchId = 0;
+  struct ActiveDirtyItem {
     std::int64_t startSample = 0;
     std::int64_t endSample = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t batchId = 0;
     std::optional<AnalysisModeState> modeOverride;
     bool replaceWholeProject = false;
   };
@@ -734,7 +737,8 @@ private:
   std::atomic<unsigned int> pendingFinalizeMask{0};
   mutable juce::CriticalSection captureQueueLock;
   std::deque<QueuedDirtyRegion> dirtyRegionQueue;
-  std::optional<ActiveReanalyzeBatch> activeReanalyzeBatch;
+  std::optional<ActiveDirtyItem> activeDirtyItem;
+  std::uint64_t lastCommittedReplaceBatchId = 0;
   std::uint64_t nextReanalyzeBatchId = 1;
   bool dirtyRegionAnalysisActive = false;
   std::atomic<std::uint64_t> captureAnalysisJobId{0};
@@ -757,7 +761,6 @@ private:
   };
   std::shared_ptr<LiveCaptureUiState> liveCaptureUiState =
       std::make_shared<LiveCaptureUiState>();
-  std::atomic<double> captureTimelineOffsetSeconds{0.0};
   static constexpr int MAX_CAPTURE_SECONDS = 300; // 5 minutes max
 
   // Non-ARA edit preview. Written from the message thread, consumed on the

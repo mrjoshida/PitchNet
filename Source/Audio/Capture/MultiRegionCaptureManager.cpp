@@ -369,33 +369,18 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
         runtimeControl->preparing.store(true, std::memory_order_seq_cst);
         runtimeControl->activePlaybackPtr.store(nullptr, std::memory_order_seq_cst);
     }
-    const std::uint64_t savedControl = runtimeControl->captureControl.load(std::memory_order_acquire);
-    const bool savedTargeted = controlTargeted(savedControl);
-    const CaptureState savedState = controlState(savedControl);
-    const bool hadArmedCapture =
-        savedState == CaptureState::WaitingForAudio || savedState == CaptureState::Capturing;
-    const bool savedTargetRangeActive = runtimeControl->targetRangeActive.load(std::memory_order_acquire);
-    const std::int64_t savedTargetStart = runtimeControl->targetStartSample.load(std::memory_order_acquire);
-    const std::int64_t savedTargetEnd = runtimeControl->targetEndSample.load(std::memory_order_acquire);
-    const std::uint64_t idleQuiesceGen = transitionControlToIdleNextGen();
+    // Rely on runtimeControl->preparing to block new audio entries during the
+    // quiesce wait so a timeout leaves captureControl, target*, and buffered
+    // FIFO chunks untouched.
     if (!waitForAudioIdle(std::chrono::milliseconds(50)))
     {
         std::lock_guard<std::mutex> pubLock(publishMutex);
-        if (hadArmedCapture)
-        {
-            runtimeControl->targetStartSample.store(savedTargetStart, std::memory_order_release);
-            runtimeControl->targetEndSample.store(savedTargetEnd, std::memory_order_release);
-            runtimeControl->targetRangeActive.store(savedTargetRangeActive, std::memory_order_release);
-            std::uint64_t expected = makeControl(idleQuiesceGen, CaptureState::Idle, false);
-            const std::uint64_t restored = makeControl(idleQuiesceGen + 1, savedState, savedTargeted);
-            runtimeControl->captureControl.compare_exchange_strong(
-                expected, restored, std::memory_order_acq_rel, std::memory_order_acquire);
-        }
         runtimeControl->preparing.store(false, std::memory_order_seq_cst);
         runtimeControl->activePlaybackPtr.store(currentSnapshot.get(), std::memory_order_seq_cst);
         return false;
     }
 
+    transitionControlToIdleNextGen();
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetRangeActive.store(false, std::memory_order_release);
 
@@ -408,8 +393,15 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
             !juce::approximatelyEqual(captureSampleRate, sampleRate))
         {
             const std::int64_t maxHostTimeline = maxTimelineSamplesForRate(sampleRate);
+            const std::int64_t newBudget = computeBudgetSamples(sampleRate, safeMaxSeconds);
+            const std::int64_t resampleBudget =
+                newBudget > 0
+                    ? std::min<std::int64_t>(kMaxBufferSamples,
+                                             newBudget + static_cast<std::int64_t>(regions.size()))
+                    : 0;
             std::map<std::int64_t, CaptureRegion> resampledMap;
             std::int64_t prevEnd = 0;
+            std::int64_t totalResampled = 0;
             for (auto& [key, region] : regions)
             {
                 juce::ignoreUnused(key);
@@ -425,6 +417,8 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
                 const auto span = computeMonotonicResampledSpan(startSec, endSec, sampleRate, prevEnd);
                 if (span.numSamples <= 0 || span.numSamples > kMaxBufferSamples)
                     continue;
+                if (resampleBudget > 0 && totalResampled + span.numSamples > resampleBudget)
+                    break;
                 if (maxHostTimeline > 0 &&
                     (span.startSample >= maxHostTimeline ||
                      span.numSamples > maxHostTimeline - span.startSample))
@@ -439,6 +433,8 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
                 next.validSamples = next.rawAudio.getNumSamples();
                 if (next.validSamples <= 0)
                     continue;
+                if (resampleBudget > 0 && totalResampled + next.validSamples > resampleBudget)
+                    break;
                 next.startSample = span.startSample;
                 if (maxHostTimeline > 0 &&
                     (next.startSample >= maxHostTimeline ||
@@ -463,6 +459,7 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
                 next.allowShortDrop = region.allowShortDrop;
                 next.generation = allocateGenerationLocked();
                 prevEnd = next.startSample + next.validSamples;
+                totalResampled += next.validSamples;
                 resampledMap[next.startSample] = std::move(next);
             }
             regions = std::move(resampledMap);
@@ -496,7 +493,6 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
             runtimeControl->audioFallbackCursor = 0;
             runtimeControl->playbackReadPosition = 0;
             runtimeControl->playbackReadPositionValid = false;
-            runtimeControl->drainNotified.store(false, std::memory_order_release);
         }
         updateAtomicMetricsLocked();
         preparedEpoch = snapshotEpoch.load(std::memory_order_acquire);
@@ -642,7 +638,6 @@ void MultiRegionCaptureManager::writeToFifoAudioThread(AudioRuntimeControl& rt,
     rt.descRing[static_cast<size_t>(dStart1)] =
         ChunkDesc{hostStartSample, numSamples, copyChannels, gen, targeted};
     rt.descFifo.finishedWrite(1);
-    rt.drainNotified.store(true, std::memory_order_release);
 }
 
 void MultiRegionCaptureManager::processCaptureBlock(
@@ -1483,16 +1478,36 @@ void MultiRegionCaptureManager::syncProcessedAudioFromProject(const Project& pro
         const auto slice = sliceExactBuffer(waveform, pStart, pEnd - pStart);
         if (slice.getNumSamples() <= 0)
             continue;
+        juce::AudioBuffer<float> nextProc;
         if (juce::approximatelyEqual(projRate, r.sampleRate) &&
             slice.getNumSamples() == static_cast<int>(r.validSamples))
         {
-            r.processedAudio.makeCopyOf(slice);
+            nextProc.makeCopyOf(slice);
         }
         else
         {
-            r.processedAudio = AudioResampler::resample(
+            nextProc = AudioResampler::resample(
                 slice, projRate, r.sampleRate, static_cast<int>(r.validSamples));
         }
+        bool identical =
+            r.processedAudio.getNumChannels() == nextProc.getNumChannels() &&
+            r.processedAudio.getNumSamples() == nextProc.getNumSamples();
+        if (identical && nextProc.getNumSamples() > 0)
+        {
+            const size_t planeBytes = static_cast<size_t>(nextProc.getNumSamples()) * sizeof(float);
+            for (int ch = 0; ch < nextProc.getNumChannels(); ++ch)
+            {
+                if (std::memcmp(r.processedAudio.getReadPointer(ch),
+                                nextProc.getReadPointer(ch), planeBytes) != 0)
+                {
+                    identical = false;
+                    break;
+                }
+            }
+        }
+        if (identical)
+            continue;
+        r.processedAudio = std::move(nextProc);
         anyUpdated = true;
     }
     if (anyUpdated)

@@ -43,6 +43,8 @@ inline bool repadProjectToTimelineOffset(Project &project,
   const double oldOffsetSamplesD = oldOffsetSeconds * static_cast<double>(sampleRate);
   const double newOffsetSamplesD = newOffsetSeconds * static_cast<double>(sampleRate);
   if (!std::isfinite(oldOffsetSamplesD) || !std::isfinite(newOffsetSamplesD) ||
+      oldOffsetSamplesD < 0.0 ||
+      oldOffsetSamplesD > static_cast<double>(kMaxContiguousTimelineSamples) ||
       newOffsetSamplesD < 0.0 ||
       newOffsetSamplesD > static_cast<double>(kMaxContiguousTimelineSamples))
     return false;
@@ -62,14 +64,13 @@ inline bool repadProjectToTimelineOffset(Project &project,
       !fitsCeiling(audioData.waveform) ||
       !fitsCeiling(audioData.originalWaveform))
     return false;
-  const int oldOffsetSamples = static_cast<int>(
-      std::min<std::int64_t>(oldOffsetSamples64, std::numeric_limits<int>::max()));
+  const int oldOffsetSamples = static_cast<int>(oldOffsetSamples64);
   const int newOffsetSamples = static_cast<int>(newOffsetSamples64);
   const int oldOffsetFrames = std::max(
-      0, static_cast<int>(std::llround(oldOffsetSeconds * sampleRate /
+      0, static_cast<int>(std::llround(static_cast<double>(oldOffsetSamples) /
                                        static_cast<double>(HOP_SIZE))));
   const int newOffsetFrames = std::max(
-      0, static_cast<int>(std::llround(newOffsetSeconds * sampleRate /
+      0, static_cast<int>(std::llround(static_cast<double>(newOffsetSamples) /
                                        static_cast<double>(HOP_SIZE))));
   const int frameDelta = newOffsetFrames - oldOffsetFrames;
 

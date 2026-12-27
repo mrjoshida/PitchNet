@@ -98,6 +98,11 @@ struct SparsePlaybackTimeline
  * Threading contract:
  * - processCaptureBlock() and processPlaybackBlock() are audio-thread safe:
  *   zero heap allocations, zero mutexes, zero spinlocks, zero I/O.
+ * - Lifetime contract: per JUCE/VST3/ARA host rules, callers must stop
+ *   initiating new calls to processCaptureBlock() / processPlaybackBlock()
+ *   before destroying MultiRegionCaptureManager. The heap-allocated
+ *   AudioRuntimeControl and 50 ms quiesce wait serve solely as a backstop
+ *   for already-entered audio callbacks preempted past destructor entry.
  * - prepare() is lifecycle-only (must not run concurrently with processBlock).
  * - All region-map mutations, draining, analysis dispatch, and serialization
  *   run on the message/non-audio thread guarded by regionsMutex.
@@ -135,10 +140,6 @@ public:
                              std::optional<std::int64_t> hostSamplePosition = std::nullopt) noexcept;
     std::uint64_t getFinalizeRequestGeneration() const noexcept;
     bool shouldFinalize() const noexcept;
-    bool consumeDrainNotification() noexcept
-    {
-        return runtimeControl->drainNotified.exchange(false, std::memory_order_acq_rel);
-    }
     bool finalizeCapture(bool* outWasTargetedRange = nullptr,
                          std::uint64_t expectedGeneration = 0) noexcept;
     bool wasLastArmTargetedRange() const noexcept { return lastArmWasTargetedRange.load(std::memory_order_acquire); }
@@ -241,7 +242,6 @@ private:
         // destructor timeout cannot UAF a stalled processCaptureBlock().
         std::atomic<std::uint64_t> captureControl{makeControl(1, CaptureState::Idle, false)};
         std::atomic<std::uint64_t> finalizeRequestGeneration{0};
-        std::atomic<bool> drainNotified{false};
         std::atomic<bool> targetRangeActive{false};
         std::atomic<std::int64_t> targetStartSample{0};
         std::atomic<std::int64_t> targetEndSample{0};
