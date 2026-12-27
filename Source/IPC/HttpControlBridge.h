@@ -33,7 +33,8 @@ class HttpControlBridge
 {
 public:
     explicit HttpControlBridge(IpcBridgeHost& host,
-                               juce::File instancesDirectory = getDefaultInstancesDir());
+                               juce::File instancesDirectory = getDefaultInstancesDir(),
+                               bool deferInitialDescriptorPublish = false);
     ~HttpControlBridge();
 
     bool start();
@@ -56,16 +57,35 @@ private:
         std::mutex messageExecMutex;
     };
 
+    struct RefresherTarget
+    {
+        std::mutex execMutex;
+        std::atomic<bool> alive{true};
+        HttpControlBridge* owner = nullptr;
+    };
+
     class DescriptorRefresher final : private juce::AsyncUpdater
     {
     public:
-        explicit DescriptorRefresher(HttpControlBridge& ownerIn) : owner(ownerIn) {}
-        void trigger() { triggerAsyncUpdate(); }
+        explicit DescriptorRefresher(std::shared_ptr<RefresherTarget> targetIn)
+            : target(std::move(targetIn)) {}
+        void trigger()
+        {
+            if (target->alive.load())
+                triggerAsyncUpdate();
+        }
         void cancel() { cancelPendingUpdate(); }
 
     private:
-        void handleAsyncUpdate() override { owner.handleDescriptorRefresh(); }
-        HttpControlBridge& owner;
+        void handleAsyncUpdate() override
+        {
+            auto t = target;
+            std::lock_guard<std::mutex> execLock(t->execMutex);
+            if (!t->alive.load() || t->owner == nullptr)
+                return;
+            t->owner->handleDescriptorRefresh();
+        }
+        std::shared_ptr<RefresherTarget> target;
     };
 
     void registerRoutes(httplib::Server& srv, int port);
@@ -90,7 +110,9 @@ private:
     std::string lastWrittenDescriptorJson;
     std::mutex statePtrMutex;
     std::shared_ptr<SharedState> sharedState = std::make_shared<SharedState>();
-    DescriptorRefresher descriptorRefresher{*this};
+    bool deferInitialPublish = false;
+    std::shared_ptr<RefresherTarget> refresherTarget;
+    DescriptorRefresher descriptorRefresher;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(HttpControlBridge)
 };

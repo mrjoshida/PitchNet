@@ -223,6 +223,16 @@ void runServeFixtureMode(const juce::File& instancesDir, bool withStub)
     pentBridge.stop();
 }
 
+void runDispatchLoopUntilPredicate(const std::function<bool()>& pred, int timeoutMs = 10000)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!pred())
+    {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+    }
+}
+
 void runAutomatedSuite()
 {
     const auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
@@ -823,8 +833,7 @@ void runAutomatedSuite()
         workerDone.store(true);
     });
 
-    while (!workerDone.load())
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+    runDispatchLoopUntilPredicate([&]() { return workerDone.load(); }, 15000);
     clientThread.join();
 
     if (!workerError.empty())
@@ -900,10 +909,17 @@ void runAutomatedSuite()
             }
             stateDone.store(true);
         });
-        while (!stateDone.load())
-            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        runDispatchLoopUntilPredicate([&]() { return stateDone.load(); }, 10000);
         stateThread.join();
         CHECK(stateOk.load());
+
+        // L4: Truncated descriptor file must be rewritten even when JSON matches lastWrittenDescriptorJson
+        CHECK(descriptorFile.replaceWithText("", false, false, "\n"));
+        CHECK(descriptorFile.getSize() == 0);
+        bridge->refreshDescriptor();
+        CHECK(descriptorFile.getSize() > 10);
+        const auto rewritten = parseJsonOrFail(descriptorFile.loadFileAsString().toStdString());
+        CHECK(rewritten.getProperty("role", "").toString() == "primary");
 
         host.araBound = false;
         host.araRoles.clear();
@@ -912,6 +928,53 @@ void runAutomatedSuite()
 
     bridge.reset();
     CHECK(!descriptorFile.existsAsFile());
+
+    // 16c. Deferred initial publish, suppressed start(), and off-message-thread start()
+    {
+        MockBridgeHost suppressedHost("Suppressed Stub", 48000.0);
+        suppressedHost.publishDescriptor = false;
+        suppressedHost.instanceRole = "ara_playback_stub";
+        pitchnet::ipc::HttpControlBridge suppressedBridge(suppressedHost, tempDir, /*deferInitialDescriptorPublish=*/true);
+        CHECK(suppressedBridge.start());
+        CHECK(!suppressedBridge.getDescriptorFile().existsAsFile());
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
+        CHECK(!suppressedBridge.getDescriptorFile().existsAsFile());
+        suppressedBridge.stop();
+
+        MockBridgeHost deferredHost("Deferred Track", 48000.0);
+        deferredHost.project = std::make_unique<Project>();
+        populateTestProject(*deferredHost.project, {60.0f, 64.0f});
+        pitchnet::ipc::HttpControlBridge deferredBridge(deferredHost, tempDir, /*deferInitialDescriptorPublish=*/true);
+        CHECK(deferredBridge.start());
+        CHECK(!deferredBridge.getDescriptorFile().existsAsFile());
+        runDispatchLoopUntilPredicate([&]() { return deferredBridge.getDescriptorFile().existsAsFile(); }, 5000);
+        const auto deferredDesc = parseJsonOrFail(deferredBridge.getDescriptorFile().loadFileAsString().toStdString());
+        CHECK(static_cast<bool>(deferredDesc.getProperty("has_project", false)) == true);
+        CHECK(static_cast<int>(deferredDesc.getProperty("note_count", 0)) == 2);
+        deferredBridge.stop();
+        CHECK(!deferredBridge.getDescriptorFile().existsAsFile());
+
+        MockBridgeHost offThreadHost("Worker Start", 48000.0);
+        offThreadHost.project = std::make_unique<Project>();
+        populateTestProject(*offThreadHost.project, {62.0f});
+        pitchnet::ipc::HttpControlBridge offThreadBridge(offThreadHost, tempDir);
+        std::atomic<bool> started{false};
+        std::atomic<bool> existedImmediately{true};
+        std::thread starter([&]() {
+            const bool okStart = offThreadBridge.start();
+            existedImmediately.store(!okStart || offThreadBridge.getDescriptorFile().existsAsFile());
+            started.store(okStart);
+        });
+        runDispatchLoopUntilPredicate([&]() { return started.load(); }, 5000);
+        starter.join();
+        CHECK(!existedImmediately.load());
+        runDispatchLoopUntilPredicate([&]() { return offThreadBridge.getDescriptorFile().existsAsFile(); }, 5000);
+        const auto offDesc = parseJsonOrFail(offThreadBridge.getDescriptorFile().loadFileAsString().toStdString());
+        CHECK(static_cast<bool>(offDesc.getProperty("has_project", false)) == true);
+        CHECK(static_cast<int>(offDesc.getProperty("note_count", 0)) == 1);
+        offThreadBridge.stop();
+        CHECK(!offThreadBridge.getDescriptorFile().existsAsFile());
+    }
 
 #if !JUCE_WINDOWS
     // 17. M2: Group/world-writable descriptor directory must be rejected

@@ -181,17 +181,17 @@ public:
     /**
      * Check if host is currently playing.
      */
-    bool isHostPlaying() const { return currentState.transport.isPlaying; }
+    bool isHostPlaying() const { return atomicState->isPlaying.load(std::memory_order_relaxed); }
 
     /**
      * Get current playback position in seconds.
      */
-    double getPositionSeconds() const { return currentState.position.timeInSeconds; }
+    double getPositionSeconds() const { return atomicState->positionSeconds.load(std::memory_order_relaxed); }
 
     /**
      * Get current tempo in BPM.
      */
-    double getTempoBpm() const { return currentState.tempo.bpm; }
+    double getTempoBpm() const { return atomicState->bpm.load(std::memory_order_relaxed); }
 
     // ========== UI Thread Methods ==========
 

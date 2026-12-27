@@ -451,6 +451,7 @@ public:
   // with no UI.
   void setEditorProcessor(PitchNetAudioProcessor *processor);
   void releaseEditorProcessor(PitchNetAudioProcessor *processor);
+  PitchNetAudioProcessor *getEditorProcessor() const;
   void ensureHeadlessPlaybackBinding();
   void prepareDocumentPlayback(double sampleRate, int maxBlockSize);
   void setDocumentProjectSnapshot(const Project &project,
@@ -521,6 +522,9 @@ private:
   PitchNetAudioProcessor *getRegionCanvasProcessor() const;
   PitchNetAudioProcessor *findProcessorForModificationKey(const juce::String &liveKey) const;
   PitchNetAudioProcessor *findProcessorForRegion(const juce::ARAPlaybackRegion *region) const;
+  bool isProcessorRegistered(const PitchNetAudioProcessor *processor) const;
+  std::vector<PitchNetAudioProcessor *> snapshotRegisteredProcessors() const;
+  mutable juce::CriticalSection registeredProcessorsLock;
   std::vector<PitchNetAudioProcessor *> registeredProcessors;
 
   bool hostEditing = false;

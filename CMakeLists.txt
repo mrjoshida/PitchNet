@@ -500,7 +500,7 @@ target_link_libraries(pitchnet_ipc PUBLIC
     juce::juce_recommended_lto_flags)
 target_compile_features(pitchnet_ipc PUBLIC cxx_std_17)
 if(WIN32)
-    target_compile_definitions(pitchnet_ipc PUBLIC WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(pitchnet_ipc PRIVATE WIN32_LEAN_AND_MEAN)
     target_link_libraries(pitchnet_ipc PUBLIC ws2_32)
 else()
     target_compile_definitions(pitchnet_ipc PUBLIC CPPHTTPLIB_USE_POLL)

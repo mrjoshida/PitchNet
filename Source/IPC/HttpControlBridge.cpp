@@ -220,17 +220,29 @@ bool writeTextFilePosixNoFollow(const std::string& tmpPath,
 
 } // namespace
 
-HttpControlBridge::HttpControlBridge(IpcBridgeHost& hostIn, juce::File instancesDirectory)
+HttpControlBridge::HttpControlBridge(IpcBridgeHost& hostIn,
+                                     juce::File instancesDirectory,
+                                     bool deferInitialDescriptorPublish)
     : host(hostIn),
       uuid(juce::Uuid().toDashedString()),
       instancesDir(std::move(instancesDirectory)),
-      descriptorFile(instancesDir.getChildFile(uuid + ".json"))
+      descriptorFile(instancesDir.getChildFile(uuid + ".json")),
+      deferInitialPublish(deferInitialDescriptorPublish),
+      refresherTarget(std::make_shared<RefresherTarget>()),
+      descriptorRefresher(refresherTarget)
 {
+    refresherTarget->owner = this;
 }
 
 HttpControlBridge::~HttpControlBridge()
 {
     stop();
+    refresherTarget->alive.store(false);
+    descriptorRefresher.cancel();
+    {
+        std::lock_guard<std::mutex> execLock(refresherTarget->execMutex);
+        refresherTarget->owner = nullptr;
+    }
 }
 
 bool HttpControlBridge::start()
@@ -379,15 +391,21 @@ bool HttpControlBridge::start()
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     const bool onMessageThread = (mm != nullptr && mm->isThisTheMessageThread());
-    if (host.shouldPublishDescriptor())
+    if (onMessageThread && !deferInitialPublish)
     {
-        if (!writeDescriptorAtomic(captureMetadata(onMessageThread)))
+        std::lock_guard<std::mutex> execLock(newState->messageExecMutex);
+        if (host.shouldPublishDescriptor())
         {
-            DBG("PitchNet IPC: failed to write safe descriptor file at " + descriptorFile.getFullPathName());
+            if (!writeDescriptorAtomic(captureMetadata(true)))
+            {
+                DBG("PitchNet IPC: failed to write safe descriptor file at " + descriptorFile.getFullPathName());
+            }
         }
     }
-    if (!onMessageThread)
+    else
+    {
         descriptorRefresher.trigger();
+    }
 
     return true;
 }
@@ -472,7 +490,7 @@ void HttpControlBridge::refreshDescriptor()
 
 void HttpControlBridge::refreshDescriptorAsync()
 {
-    if (!running.load())
+    if (!running.load() || !refresherTarget->alive.load())
         return;
     descriptorRefresher.trigger();
 }
@@ -516,7 +534,9 @@ bool HttpControlBridge::writeDescriptorAtomic(const InstanceMetadata& meta)
 {
     std::lock_guard<std::mutex> fileLock(descriptorFileMutex);
     const auto jsonText = (juce::JSON::toString(metadataToJson(meta), false) + "\n").toStdString();
-    if (jsonText == lastWrittenDescriptorJson && descriptorFile.existsAsFile())
+    if (jsonText == lastWrittenDescriptorJson &&
+        descriptorFile.existsAsFile() &&
+        descriptorFile.getSize() == static_cast<juce::int64>(lastWrittenDescriptorJson.size()))
         return true;
 
     const auto seq = tmpFileSeq.fetch_add(1) + 1;

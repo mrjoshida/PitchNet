@@ -328,7 +328,7 @@ const juce::String PitchNetAudioProcessor::getName() const {
 
 void PitchNetAudioProcessor::updateTrackProperties(
     const TrackProperties &properties) {
-  if (properties.name.has_value() && properties.name->isNotEmpty()) {
+  if (properties.name.has_value()) {
     {
       const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
       hostTrackName = *properties.name;
@@ -2944,6 +2944,8 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
 #endif
     if (mainComponent)
       mainComponent->bindUndoManager(undoManager.get());
+    if (ipcBridge)
+      ipcBridge->refreshDescriptorAsync();
   };
 
   {
@@ -4478,6 +4480,8 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
           break;
         }
       }
+      if (ipcBridge)
+        ipcBridge->refreshDescriptorAsync();
       return;
     }
 
@@ -4532,6 +4536,12 @@ void PitchNetAudioProcessor::adoptMacroParameters(Project &project) {
   if (const auto restored = project.getMacroParameters())
     *macroParameters = *restored;
   project.setMacroParameters(macroParameters);
+}
+
+void PitchNetAudioProcessor::detachAraDocumentController(
+    PitchNetDocumentController *dc) noexcept {
+  if (araDocumentController == dc)
+    araDocumentController = nullptr;
 }
 
 void PitchNetAudioProcessor::setAraDocumentController(
@@ -4621,9 +4631,10 @@ PitchNetAudioProcessor::~PitchNetAudioProcessor() {
   // ARA objects. Drop only the binding that belongs to this processor so later
   // callbacks cannot use stale raw pointers or processor-capturing lambdas.
   if (araDocumentController) {
+    araDocumentController->unregisterProcessor(this);
     araDocumentController->releaseEditorProcessor(this);
     araDocumentController->releaseOwningProcessor(this);
-    araDocumentController->unregisterProcessor(this);
+    araDocumentController = nullptr;
   }
 }
 #else

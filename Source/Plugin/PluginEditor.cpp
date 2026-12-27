@@ -346,9 +346,16 @@ PitchNetAudioProcessorEditor::~PitchNetAudioProcessorEditor() {
         // here: both are owned by the processor and must stay live so ARA
         // playback and project restore keep working headlessly after the editor
         // closes. The processor detaches them in its destructor.
-        pitchDocController->releaseEditorProcessor(&audioProcessor);
+        if (ownsProcessorMainView)
+          pitchDocController->releaseEditorProcessor(&audioProcessor);
         if (pitchDocController->getMainComponent() == mainView.get()) {
-          pitchDocController->setMainComponent(nullptr);
+          auto *surviving = pitchDocController->getEditorProcessor();
+          IMainView *restoredView =
+              (surviving != nullptr &&
+               surviving->getMainComponent() != mainView.get())
+                  ? surviving->getMainComponent()
+                  : nullptr;
+          pitchDocController->setMainComponent(restoredView);
         }
       }
     }
@@ -1012,6 +1019,48 @@ PitchNetAudioProcessorEditor::collectAraPlaybackRegions() const {
         addRegions(sequence->getPlaybackRegions<juce::ARAPlaybackRegion>());
   }
 
+  // Isolate to sequences owned by this plugin instance in shared-ARA hosts
+  // (e.g. REAPER) so clips from sibling tracks never leak into this card or
+  // analysis queue.
+  std::vector<juce::ARARegionSequence *> instanceSequences;
+  const auto addOwnedSequence =
+      [&instanceSequences](juce::ARARegionSequence *seq) {
+        if (seq != nullptr &&
+            std::find(instanceSequences.begin(), instanceSequences.end(),
+                      seq) == instanceSequences.end())
+          instanceSequences.push_back(seq);
+      };
+  if (auto *renderer = audioProcessor.getPlaybackRenderer())
+    for (auto *r : renderer->getPlaybackRegions<juce::ARAPlaybackRegion>())
+      if (r != nullptr)
+        addOwnedSequence(r->getRegionSequence());
+  if (auto *editorRenderer = audioProcessor.getEditorRenderer()) {
+    for (auto *r :
+         editorRenderer->getPlaybackRegions<juce::ARAPlaybackRegion>())
+      if (r != nullptr)
+        addOwnedSequence(r->getRegionSequence());
+    for (auto *seq :
+         editorRenderer->getRegionSequences<juce::ARARegionSequence>())
+      addOwnedSequence(seq);
+  }
+  if (instanceSequences.empty())
+    if (auto *resolved = resolveInstanceRegionSequence(document))
+      addOwnedSequence(resolved);
+
+  if (!instanceSequences.empty()) {
+    regions.erase(
+        std::remove_if(
+            regions.begin(), regions.end(),
+            [&instanceSequences](juce::ARAPlaybackRegion *region) {
+              return region == nullptr ||
+                     std::find(instanceSequences.begin(),
+                               instanceSequences.end(),
+                               region->getRegionSequence()) ==
+                         instanceSequences.end();
+            }),
+        regions.end());
+  }
+
   // Timeline order, so the list reads the way the arrangement does.
   std::stable_sort(regions.begin(), regions.end(),
                    [](juce::ARAPlaybackRegion *a, juce::ARAPlaybackRegion *b) {
@@ -1555,12 +1604,10 @@ void PitchNetAudioProcessorEditor::onNewSelection(
     rendererRegions = renderer->getPlaybackRegions<juce::ARAPlaybackRegion>();
 
   juce::ARARegionSequence *instanceSequence = nullptr;
-  if (rendererRegions.empty()) {
-    if (auto *editorView = getARAEditorView())
-      if (auto *docController = editorView->getDocumentController())
-        instanceSequence = resolveInstanceRegionSequence(
-            static_cast<juce::ARADocument *>(docController->getDocument()));
-  }
+  if (auto *editorView = getARAEditorView())
+    if (auto *docController = editorView->getDocumentController())
+      instanceSequence = resolveInstanceRegionSequence(
+          static_cast<juce::ARADocument *>(docController->getDocument()));
 
   const auto isAssignedToThisInstance =
       [&rendererRegions, instanceSequence](juce::ARAPlaybackRegion *region) {
@@ -1606,7 +1653,7 @@ void PitchNetAudioProcessorEditor::onNewSelection(
   }
 
   if (target == nullptr) {
-    if (instanceSequence != nullptr && audioProcessor.getActiveAraRegionKey().isNotEmpty())
+    if (!rendererRegions.empty() || instanceSequence != nullptr)
       return;
     if (!regions.empty())
       target = regions.front();

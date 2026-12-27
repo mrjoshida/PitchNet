@@ -198,6 +198,7 @@ public:
   // working headlessly after the editor closes; the processor clears it in its
   // destructor when the realtime processor actually goes away.
   void setAraDocumentController(PitchNetDocumentController *dc);
+  void detachAraDocumentController(PitchNetDocumentController *dc) noexcept;
 
   // ARA bind hook: runs when the host binds this instance to ARA, including
   // when a saved project is loaded with the UI closed. Establishes the
@@ -226,6 +227,9 @@ public:
   juce::String getActiveAraRegionKey() const { return activeRegionKey; }
   juce::String getActiveAraRegionSelector() const {
     return activeRegionSelector;
+  }
+  std::uint64_t getAraCanvasEditSerial() const noexcept {
+    return araCanvasEditSerial;
   }
   // Read-only view of a modification's Project, for drawing the regions of a
   // track in Track mode. For the modification on the canvas this is the live

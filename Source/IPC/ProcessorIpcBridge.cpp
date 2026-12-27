@@ -14,7 +14,8 @@ namespace pitchnet::ipc
 
 ProcessorIpcBridge::ProcessorIpcBridge(PitchNetAudioProcessor& processorIn)
     : processor(processorIn),
-      bridge(std::make_unique<HttpControlBridge>(*this))
+      bridge(std::make_unique<HttpControlBridge>(
+          *this, getDefaultInstancesDir(), /*deferInitialDescriptorPublish=*/true))
 {
 }
 
@@ -181,14 +182,15 @@ bool ProcessorIpcBridge::isActiveProjectHydratedForEditing() const
         processor.araRegionProjectNeedsSourceHydration(processor.activeRegionKey))
         return false;
 #endif
-    if (auto* project = const_cast<ProcessorIpcBridge*>(this)->getActiveProject())
-    {
-        if (project->isPolyphonic())
-            return project->getPolyphonicTake() != nullptr;
-        if (project->getAudioData().getNumFrames() <= 0)
-            return false;
-    }
-    return true;
+    auto* project = const_cast<ProcessorIpcBridge*>(this)->getActiveProject();
+    if (project == nullptr)
+        return false;
+    if (project->isPolyphonic())
+        return project->getPolyphonicTake() != nullptr;
+    const auto& audio = project->getAudioData();
+    return audio.getNumFrames() > 0 &&
+           audio.waveform.getNumSamples() > 0 &&
+           audio.originalWaveform.getNumSamples() > 0;
 }
 
 juce::String ProcessorIpcBridge::getActiveRegionKey() const
@@ -245,9 +247,12 @@ bool ProcessorIpcBridge::hasAnyHydratedProject() const
             continue;
         if (processor.araRegionProjectNeedsSourceHydration(entry.first))
             continue;
+        const auto& audio = entry.second.project->getAudioData();
         const bool isHydrated = entry.second.project->isPolyphonic()
             ? (entry.second.project->getPolyphonicTake() != nullptr)
-            : (entry.second.project->getAudioData().getNumFrames() > 0);
+            : (audio.getNumFrames() > 0 &&
+               audio.waveform.getNumSamples() > 0 &&
+               audio.originalWaveform.getNumSamples() > 0);
         if (isHydrated)
             return true;
     }
@@ -259,7 +264,9 @@ juce::String ProcessorIpcBridge::getInstanceRole() const
 {
 #if JucePlugin_Enable_ARA
     if (processor.isBoundToARA() &&
+        processor.isPlaybackRenderer() &&
         !processor.isEditorView() &&
+        !processor.isEditorRenderer() &&
         processor.mainComponent == nullptr &&
         !hasAnyHydratedProject())
     {

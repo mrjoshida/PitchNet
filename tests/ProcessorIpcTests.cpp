@@ -6,7 +6,9 @@
 #include "TestAssert.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -63,6 +65,26 @@ juce::var parseJson(const std::string& body)
     return out;
 }
 
+void waitOnMessageThread(const std::function<bool()>& pred, int timeoutMs = 10000)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!pred())
+    {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+    }
+}
+
+void waitFlagBounded(const std::atomic<bool>& flag, int timeoutMs = 10000)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!flag.load())
+    {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+}
+
 } // namespace
 
 int main()
@@ -88,7 +110,15 @@ int main()
         props.name = "Lead Vox Real";
         processor.updateTrackProperties(props);
 
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+        waitOnMessageThread([&]() {
+            const auto files = tempDir.findChildFiles(juce::File::findFiles, false, "*.json");
+            if (files.size() != 1)
+                return false;
+            const auto txt = files.getReference(0).loadFileAsString();
+            juce::var parsed;
+            return juce::JSON::parse(txt, parsed).wasOk() &&
+                   parsed.getProperty("track_name", "").toString() == "Lead Vox Real";
+        }, 5000);
 
         const auto filesBefore = tempDir.findChildFiles(juce::File::findFiles, false, "*.json");
         CHECK(filesBefore.size() == 1);
@@ -120,8 +150,7 @@ int main()
                 }
                 preDone.store(true);
             });
-            while (!preDone.load())
-                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            waitOnMessageThread([&]() { return preDone.load(); }, 10000);
             preThread.join();
             CHECK(preOk.load());
         }
@@ -129,13 +158,18 @@ int main()
         auto synthetic = makeSyntheticProject();
         processor.updateProjectStateFromEditor(synthetic);
 
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+        waitOnMessageThread([&]() {
+            juce::var parsed;
+            return juce::JSON::parse(descriptorFile.loadFileAsString(), parsed).wasOk() &&
+                   static_cast<bool>(parsed.getProperty("has_project", false)) &&
+                   static_cast<int>(parsed.getProperty("note_count", 0)) == 3;
+        }, 5000);
 
         const auto desc = parseJson(descriptorFile.loadFileAsString().toStdString());
         CHECK(static_cast<bool>(desc.getProperty("has_project", false)) == true);
         CHECK(static_cast<int>(desc.getProperty("note_count", 0)) == 3);
 
-        // Stress concurrent updateTrackProperties + prepareToPlay from worker thread alongside real HTTP mutations.
+        // Stress concurrent updateTrackProperties() from a worker thread alongside real HTTP mutations.
         std::atomic<bool> done{false};
         std::atomic<bool> ok{false};
         std::string err;
@@ -214,8 +248,7 @@ int main()
                         um->undo();
                         doneUndo.store(true);
                     });
-                    while (!doneUndo.load())
-                        std::this_thread::yield();
+                    waitFlagBounded(doneUndo, 5000);
                     auto r = cli.Get("/notes");
                     CHECK(r != nullptr && r->status == 200);
                     return parseJson(r->body).getArray()->size();
@@ -226,8 +259,7 @@ int main()
                         um->redo();
                         doneRedo.store(true);
                     });
-                    while (!doneRedo.load())
-                        std::this_thread::yield();
+                    waitFlagBounded(doneRedo, 5000);
                     auto r = cli.Get("/notes");
                     CHECK(r != nullptr && r->status == 200);
                     return parseJson(r->body).getArray()->size();
@@ -260,8 +292,7 @@ int main()
             done.store(true);
         });
 
-        while (!done.load())
-            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        waitOnMessageThread([&]() { return done.load(); }, 15000);
 
         propThread.join();
         httpThread.join();
@@ -271,12 +302,20 @@ int main()
         CHECK(ok.load());
 
         // H1: Unhydrated project shell (empty melSpectrogram) must reject edits with 409
-        // without wiping audioData.f0.
+        // without wiping audioData.f0, and report has_project == false and note_count == 0.
         auto unhydrated = makeSyntheticProject();
         unhydrated.getAudioData().melSpectrogram.clear();
         const auto savedF0Size = unhydrated.getAudioData().f0.size();
         CHECK(savedF0Size > 0);
         processor.updateProjectStateFromEditor(unhydrated);
+
+        waitOnMessageThread([&]() {
+            juce::var parsed;
+            return juce::JSON::parse(descriptorFile.loadFileAsString(), parsed).wasOk() &&
+                   !static_cast<bool>(parsed.getProperty("has_project", true));
+        }, 5000);
+        const auto unhydDesc = parseJson(descriptorFile.loadFileAsString().toStdString());
+        CHECK(static_cast<bool>(unhydDesc.getProperty("has_project", true)) == false);
 
         std::atomic<bool> unhydDone{false};
         std::atomic<bool> unhydOk{false};
@@ -284,17 +323,35 @@ int main()
             httplib::Client cli("127.0.0.1", port);
             cli.set_connection_timeout(5, 0);
             cli.set_read_timeout(5, 0);
+            auto stateRes = cli.Get("/state");
+            auto notesRes = cli.Get("/notes");
+            if (stateRes == nullptr || stateRes->status != 200 ||
+                notesRes == nullptr || notesRes->status != 200)
+            {
+                unhydDone.store(true);
+                return;
+            }
+            const auto st = parseJson(stateRes->body);
+            const auto nt = parseJson(notesRes->body);
+            const auto* ntArr = nt.getArray();
+            if (ntArr == nullptr || ntArr->size() == 0)
+            {
+                unhydDone.store(true);
+                return;
+            }
+            const auto realNoteId = static_cast<juce::int64>(ntArr->getReference(0).getProperty("id", 0));
             auto editRes = cli.Post(
                 "/notes/edit",
-                "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[1],\"value\":2.0}]}",
+                "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + std::to_string(realNoteId) + "],\"value\":2.0}]}",
                 "application/json");
             auto quantRes = cli.Post("/notes/quantize", "{\"center_pct\":100}", "application/json");
-            unhydOk.store(editRes != nullptr && editRes->status == 409 &&
+            unhydOk.store(static_cast<bool>(st.getProperty("has_project", true)) == false &&
+                          static_cast<int>(st.getProperty("note_count", -1)) == 3 &&
+                          editRes != nullptr && editRes->status == 409 &&
                           quantRes != nullptr && quantRes->status == 409);
             unhydDone.store(true);
         });
-        while (!unhydDone.load())
-            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        waitOnMessageThread([&]() { return unhydDone.load(); }, 10000);
         unhydThread.join();
         CHECK(unhydOk.load());
         const auto* preserved = processor.projectForPersistentState();
@@ -304,12 +361,21 @@ int main()
         auto hydratedForEditor = makeSyntheticProject();
         processor.updateProjectStateFromEditor(hydratedForEditor);
         processor.getUndoManager()->clear();
-        juce::MessageManager::getInstance()->runDispatchLoopUntil(40);
+        waitOnMessageThread([&]() {
+            juce::var parsed;
+            return juce::JSON::parse(descriptorFile.loadFileAsString(), parsed).wasOk() &&
+                   static_cast<bool>(parsed.getProperty("has_project", false));
+        }, 5000);
 
         {
             std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
             CHECK(editor != nullptr);
-            juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+            waitOnMessageThread([&]() {
+                juce::var parsed;
+                return juce::JSON::parse(descriptorFile.loadFileAsString(), parsed).wasOk() &&
+                       static_cast<bool>(parsed.getProperty("has_editor", false)) &&
+                       static_cast<bool>(parsed.getProperty("has_project", false));
+            }, 5000);
 
             const auto descOpen = parseJson(descriptorFile.loadFileAsString().toStdString());
             CHECK(static_cast<bool>(descOpen.getProperty("has_editor", false)) == true);
@@ -350,8 +416,7 @@ int main()
                                 processor.getUndoManager()->undo();
                             flag.store(true);
                         });
-                        while (!flag.load())
-                            std::this_thread::yield();
+                        waitFlagBounded(flag, 5000);
                     };
 
                     runUm(false);
@@ -370,8 +435,7 @@ int main()
                 }
                 edDone.store(true);
             });
-            while (!edDone.load())
-                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            waitOnMessageThread([&]() { return edDone.load(); }, 10000);
             edThread.join();
             if (!edErr.empty())
                 std::cerr << "Editor-open IPC test error: " << edErr << "\n";
@@ -379,7 +443,12 @@ int main()
 
             // Close editor -> headless edit +3.0st -> reopen editor -> undo reverts to 69
             editor.reset();
-            juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+            waitOnMessageThread([&]() {
+                juce::var parsed;
+                return juce::JSON::parse(descriptorFile.loadFileAsString(), parsed).wasOk() &&
+                       !static_cast<bool>(parsed.getProperty("has_editor", true)) &&
+                       static_cast<bool>(parsed.getProperty("has_project", false));
+            }, 5000);
             const auto descClosed = parseJson(descriptorFile.loadFileAsString().toStdString());
             CHECK(static_cast<bool>(descClosed.getProperty("has_editor", true)) == false);
             CHECK(static_cast<bool>(descClosed.getProperty("has_project", false)) == true);
@@ -402,14 +471,17 @@ int main()
                            static_cast<int>(parseJson(nAfter->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 72);
                 hlDone.store(true);
             });
-            while (!hlDone.load())
-                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            waitOnMessageThread([&]() { return hlDone.load(); }, 10000);
             hlThread.join();
             CHECK(hlOk.load());
 
             editor.reset(processor.createEditor());
             CHECK(editor != nullptr);
-            juce::MessageManager::getInstance()->runDispatchLoopUntil(80);
+            waitOnMessageThread([&]() {
+                juce::var parsed;
+                return juce::JSON::parse(descriptorFile.loadFileAsString(), parsed).wasOk() &&
+                       static_cast<bool>(parsed.getProperty("has_editor", false));
+            }, 5000);
 
             processor.getUndoManager()->undo();
             juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
@@ -425,8 +497,7 @@ int main()
                                static_cast<int>(parseJson(nReverted->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 69);
                 verifyDone.store(true);
             });
-            while (!verifyDone.load())
-                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            waitOnMessageThread([&]() { return verifyDone.load(); }, 10000);
             verifyThread.join();
             CHECK(verifyOk.load());
 

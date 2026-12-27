@@ -158,24 +158,24 @@ target_link_libraries(ProcessorIpcTests PRIVATE PitchNetPlugin pitchnet_ipc pitc
 target_compile_features(ProcessorIpcTests PRIVATE cxx_std_17)
 target_compile_definitions(ProcessorIpcTests PRIVATE
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_APPLICATION_NAME_STRING="PitchNet"
+    JUCE_APPLICATION_NAME_STRING="${PITCHNET_PRODUCT_NAME}"
     JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}"
-    JucePlugin_Name="PitchNet"
+    JucePlugin_Name="${PITCHNET_PRODUCT_NAME}"
     JucePlugin_Manufacturer="Session Loops"
     JucePlugin_ManufacturerCode=0x534c5053
     JucePlugin_PluginCode=0x50544531
-    JucePlugin_Version=1.0.5
+    JucePlugin_Version=${PROJECT_VERSION}
     JucePlugin_VersionCode=0x10005
-    JucePlugin_VersionString="1.0.5"
-    JucePlugin_Desc="PitchNet"
+    JucePlugin_VersionString="${PROJECT_VERSION}"
+    JucePlugin_Desc="${PITCHNET_PRODUCT_NAME}"
     JucePlugin_IsSynth=0
     JucePlugin_WantsMidiInput=0
     JucePlugin_ProducesMidiOutput=0
     JucePlugin_IsMidiEffect=0
     JucePlugin_EditorRequiresKeyboardFocus=1
-    JucePlugin_CFBundleIdentifier=com.sessionloops.pitchnet
-    JucePlugin_ARAFactoryID="com.sessionloops.pitchnet.arafactory.1.0.5"
-    JucePlugin_ARADocumentArchiveID="com.sessionloops.pitchnet.aradocumentarchive.1"
+    JucePlugin_CFBundleIdentifier=${PITCHNET_BUNDLE_ID}
+    JucePlugin_ARAFactoryID="${PITCHNET_BUNDLE_ID}.arafactory.${PROJECT_VERSION}"
+    JucePlugin_ARADocumentArchiveID="${PITCHNET_BUNDLE_ID}.aradocumentarchive.1"
     JucePlugin_ARACompatibleArchiveIDs=""
     JucePlugin_ARAContentTypes=1
     JucePlugin_ARATransformationFlags=0)
