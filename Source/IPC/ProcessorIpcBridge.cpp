@@ -157,7 +157,11 @@ int ProcessorIpcBridge::getRegionCount() const
 double ProcessorIpcBridge::getTimelineOffsetSeconds() const
 {
 #if JucePlugin_Enable_ARA
-    if (processor.activeModification != nullptr)
+    const bool nonRegionFallback =
+        processor.mainComponent != nullptr &&
+        processor.mainComponent->getProject() != nullptr &&
+        !processor.canvasShowsActiveAraRegion;
+    if (!nonRegionFallback && processor.activeModification != nullptr)
     {
         const auto span = processor.activeRegionSpanInModificationTime();
         return processor.activeRegionStartSeconds - span.first;
@@ -198,6 +202,10 @@ bool ProcessorIpcBridge::isActiveProjectHydratedForEditing() const
 juce::String ProcessorIpcBridge::getActiveRegionKey() const
 {
 #if JucePlugin_Enable_ARA
+    if (processor.mainComponent != nullptr &&
+        processor.mainComponent->getProject() != nullptr &&
+        !processor.canvasShowsActiveAraRegion)
+        return {};
     return processor.activeRegionKey;
 #else
     return {};
@@ -338,7 +346,11 @@ Project* ProcessorIpcBridge::getActiveProject()
 PitchUndoManager* ProcessorIpcBridge::getActiveUndoManager()
 {
 #if JucePlugin_Enable_ARA
-    if (processor.activeRegionKey.isNotEmpty())
+    const bool nonRegionFallback =
+        processor.mainComponent != nullptr &&
+        processor.mainComponent->getProject() != nullptr &&
+        !processor.canvasShowsActiveAraRegion;
+    if (!nonRegionFallback && processor.activeRegionKey.isNotEmpty())
     {
         if (processor.onAraUndoManagerRequested)
         {
@@ -563,15 +575,20 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
 
         if (recorded.getNumSamples() > 0 && rate > 0)
         {
-            const double hostRate = processor.getHostSampleRate() > 0.0
-                ? processor.getHostSampleRate()
+            const double srNow = processor.getHostSampleRate();
+            const double hostRate = (std::isfinite(srNow) && srNow > 0.0)
+                ? srNow
                 : static_cast<double>(rate);
             const double scale = static_cast<double>(rate) / hostRate;
+            if (!std::isfinite(scale) || scale <= 0.0)
+                return {false, {}, "Invalid sample rate configuration."};
             const double maxLocal = static_cast<double>(recorded.getNumSamples());
 
             // Non-ARA recorded buffers are already padded onto the host timeline starting at sample 0.
             const double localStartD = std::clamp(static_cast<double>(startSample) * scale, 0.0, maxLocal);
             const double localEndD = std::clamp(static_cast<double>(endSample) * scale, localStartD, maxLocal);
+            if (!std::isfinite(localStartD) || !std::isfinite(localEndD))
+                return {false, {}, "Requested sample range could not be represented safely."};
             const int localStart = static_cast<int>(std::llround(localStartD));
             const int localEnd = static_cast<int>(std::llround(localEndD));
 

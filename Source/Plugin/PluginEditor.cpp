@@ -354,7 +354,8 @@ PitchNetAudioProcessorEditor::~PitchNetAudioProcessorEditor() {
           if (surviving != nullptr) {
             std::lock_guard<std::recursive_mutex> lock(
                 surviving->lifecycleMutex);
-            if (surviving->processor != nullptr &&
+            if (surviving->alive.load(std::memory_order_acquire) &&
+                surviving->processor != nullptr &&
                 surviving->processor->getMainComponent() != mainView.get())
               restoredView = surviving->processor->getMainComponent();
           }
@@ -480,7 +481,7 @@ void PitchNetAudioProcessorEditor::setupARAMode() {
       auto* project = const_cast<Project*>(audioProcessor.getAraProjectForPreview(
           modification, revision, fromCanvas));
       if (project && audioProcessor.araRegionProjectNeedsSourceHydration(key)) {
-        pitchDocController->requestRegionCanvasAnalysis(region);
+        pitchDocController->requestRegionCanvasAnalysis(region, &audioProcessor);
         project = const_cast<Project*>(audioProcessor.getAraProjectForPreview(
             modification, revision, fromCanvas));
       }

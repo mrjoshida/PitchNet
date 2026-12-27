@@ -299,9 +299,9 @@ private:
                     }
                     else
                     {
-                        if (!project->removeNoteById(step.secondNote.getId()) &&
-                            project->findNoteById(step.originalNote.getId()) == nullptr)
+                        if (project->findNoteById(step.originalNote.getId()) == nullptr)
                             break;
+                        project->removeNoteById(step.secondNote.getId());
                         restoreNotes(*project, {step.originalNote});
                         restoreNotes(*project, step.neighboursBefore);
                         expandNote(step.originalNote);
@@ -315,8 +315,7 @@ private:
                 {
                     if (isRedo)
                     {
-                        if (project->findNoteById(step.mergedNote.getId()) == nullptr &&
-                            project->findNoteById(step.secondNote.getId()) == nullptr)
+                        if (project->findNoteById(step.mergedNote.getId()) == nullptr)
                             break;
                         restoreNotes(*project, {step.mergedNote});
                         project->removeNoteById(step.secondNote.getId());
@@ -414,7 +413,7 @@ public:
 
     void undo() override { apply(false, true); }
     void redo() override { apply(true, true); }
-    void applyInitial() { apply(true, false); }
+    bool applyInitial() { return apply(true, false); }
 
     juce::String getName() const override { return "IPC Quantize"; }
     bool ownsProjectContext() const override { return true; }
@@ -425,13 +424,13 @@ public:
     bool requiresAudioResynthesis() const override { return false; }
 
 private:
-    void apply(bool isRedo, bool shouldNotify)
+    bool apply(bool isRedo, bool shouldNotify)
     {
         if (hostAlive && !hostAlive->load())
-            return;
+            return false;
         auto* project = resolveProject ? resolveProject() : nullptr;
         if (project == nullptr)
-            return;
+            return false;
 
         int minFrame = std::numeric_limits<int>::max();
         int maxFrame = -1;
@@ -464,7 +463,7 @@ private:
         {
             if (applyProjectCenter)
                 project->setPitchCenter(isRedo ? newProjectCenter : oldProjectCenter);
-            return;
+            return false;
         }
 
         if (applyProjectCenter)
@@ -476,6 +475,7 @@ private:
         rebuildAndMarkDirty(*project, minFrame, maxFrame);
         if (shouldNotify && onChanged)
             onChanged(*project, false, true);
+        return true;
     }
 
     std::shared_ptr<std::atomic<bool>> hostAlive;
@@ -1342,7 +1342,8 @@ EngineResult NoteEditEngine::applyQuantize(
             hasCenter && quantizeAllNotes,
             hasDrift,
             context.regionKey);
-        action->applyInitial();
+        if (!action->applyInitial())
+            return {409, makeErrorJson("Active project could not be resolved for quantization.")};
         if (undoManager != nullptr)
             undoManager->addAction(std::move(action));
         if (context.onChanged)

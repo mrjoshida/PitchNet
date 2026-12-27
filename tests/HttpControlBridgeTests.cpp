@@ -1008,6 +1008,41 @@ void runAutomatedSuite()
     bridge.reset();
     CHECK(!descriptorFile.existsAsFile());
 
+    // 16b2. Unresolved quantize returns 409 without pushing undo; orphaned split undo preserves secondNote.
+    {
+        Project qProj;
+        populateTestProject(qProj, {67.25f, 69.0f});
+        PitchUndoManager qUm(16);
+        int notifyCount = 0;
+        pitchnet::ipc::EditContext nullCtx;
+        nullCtx.resolveProject = []() -> Project* { return nullptr; };
+        nullCtx.onChanged = [&](Project&, bool, bool) { ++notifyCount; };
+        const auto qVar = parseJsonOrFail("{\"center_pct\":100}");
+        const auto qRes = pitchnet::ipc::NoteEditEngine::applyQuantize(qProj, &qUm, qVar, nullCtx);
+        CHECK(qRes.statusCode == 409);
+        CHECK(!qUm.canUndo());
+        CHECK(notifyCount == 0);
+
+        Project sProj;
+        populateTestProject(sProj, {67.0f});
+        PitchUndoManager sUm(16);
+        const auto origId = sProj.getNotes().front().getId();
+        pitchnet::ipc::EditContext liveCtx;
+        liveCtx.resolveProject = [&]() -> Project* { return &sProj; };
+        const double splitSec = static_cast<double>(framesToSeconds(kNoteFrames / 2));
+        const auto splitVar = parseJsonOrFail(
+            "{\"ops\":[{\"type\":\"split_at\",\"ids\":[" + std::to_string(origId) +
+            "],\"value\":" + std::to_string(splitSec) + "}]}");
+        const auto splitRes = pitchnet::ipc::NoteEditEngine::applyEditBatch(sProj, &sUm, splitVar, liveCtx);
+        CHECK(splitRes.statusCode == 200);
+        CHECK(sProj.getNotes().size() == 2);
+        const auto secondId = sProj.getNotes().back().getId();
+        CHECK(sProj.removeNoteById(origId));
+        CHECK(sUm.canUndo());
+        sUm.undo();
+        CHECK(sProj.findNoteById(secondId) != nullptr);
+    }
+
     // 16c. Deferred initial publish, suppressed start(), and off-message-thread start()
     {
         MockBridgeHost suppressedHost("Suppressed Stub", 48000.0);

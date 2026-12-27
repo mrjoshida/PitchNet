@@ -191,13 +191,6 @@ public:
     return hostSampleRate.load(std::memory_order_relaxed);
   }
 
-#if JucePlugin_Enable_ARA
-  juce::AudioProcessorARAExtension *getARAClientExtensions();
-
-  // Bind the realtime processor to the ARA document controller. Ownership of
-  // the binding lives with the processor (not the editor) so ARA playback keeps
-  // working headlessly after the editor closes; the processor clears it in its
-  // destructor when the realtime processor actually goes away.
   bool hasEditorOpenAtomic() const noexcept {
     return atomicHasEditor.load(std::memory_order_relaxed);
   }
@@ -209,6 +202,14 @@ public:
   }
   void refreshAtomicHasCachedProject() noexcept;
   void updateHeadlessAudioSnapshot(const Project *project);
+
+#if JucePlugin_Enable_ARA
+  juce::AudioProcessorARAExtension *getARAClientExtensions();
+
+  // Bind the realtime processor to the ARA document controller. Ownership of
+  // the binding lives with the processor (not the editor) so ARA playback keeps
+  // working headlessly after the editor closes; the processor clears it in its
+  // destructor when the realtime processor actually goes away.
   void setAraDocumentController(PitchNetDocumentController *dc);
   void detachAraDocumentController(PitchNetDocumentController *dc) noexcept;
   const std::shared_ptr<AraProcessorRegistration> &getAraRegistration() const noexcept {
