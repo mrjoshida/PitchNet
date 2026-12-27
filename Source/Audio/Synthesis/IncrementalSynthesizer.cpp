@@ -718,7 +718,6 @@ IncrementalSynthesizer::IncrementalSynthesizer() = default;
 IncrementalSynthesizer::~IncrementalSynthesizer() { cancel(); }
 
 void IncrementalSynthesizer::cancel() {
-  jobId.fetch_add(1, std::memory_order_acq_rel);
   std::shared_ptr<std::atomic<bool>> flag;
   {
     std::lock_guard<std::mutex> lock(cancelFlagMutex);

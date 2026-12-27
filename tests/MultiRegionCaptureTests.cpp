@@ -1212,6 +1212,61 @@ void round14PublishEpochAndClearDeserializeRace()
     }
 }
 
+void round17SinglePnmrDuplicateAndOverlapRejection()
+{
+    auto buildTwoRecordPnmr = [](std::int64_t s1, std::int64_t s2) {
+        juce::MemoryBlock block;
+        juce::MemoryOutputStream out(block, false);
+        out.writeInt(static_cast<int>(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureMagic));
+        out.writeInt(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureVersion);
+        out.writeInt(2);
+        const std::int64_t starts[2] = {s1, s2};
+        for (int i = 0; i < 2; ++i)
+        {
+            out.writeInt64(starts[i]);
+            out.writeDouble(48000.0);
+            out.writeInt(1);
+            out.writeInt(64);
+            out.writeBool(false);
+            out.writeInt64(static_cast<juce::int64>(i + 1));
+            out.writeBool(false);
+            out.writeInt(0);
+            for (int k = 0; k < 64; ++k)
+                out.writeFloat(0.1f);
+        }
+        return block;
+    };
+
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    CHECK(mgr.prepare(48000.0, 1, 64, 10));
+
+    // Duplicate startSample rejected.
+    {
+        auto dup = buildTwoRecordPnmr(100, 100);
+        juce::MemoryInputStream in(dup.getData(), dup.getSize(), false);
+        CHECK(!mgr.deserializeRegions(in));
+    }
+    // Overlapping records rejected.
+    {
+        auto overlap = buildTwoRecordPnmr(100, 140);
+        juce::MemoryInputStream in(overlap.getData(), overlap.getSize(), false);
+        CHECK(!mgr.deserializeRegions(in));
+    }
+    // Unsorted / out-of-order records rejected.
+    {
+        auto unsorted = buildTwoRecordPnmr(200, 100);
+        juce::MemoryInputStream in(unsorted.getData(), unsorted.getSize(), false);
+        CHECK(!mgr.deserializeRegions(in));
+    }
+    // Valid sorted disjoint records accepted.
+    {
+        auto valid = buildTwoRecordPnmr(100, 200);
+        juce::MemoryInputStream in(valid.getData(), valid.getSize(), false);
+        CHECK(mgr.deserializeRegions(in));
+        CHECK(mgr.getRegionCount() == 2);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1240,6 +1295,7 @@ int main()
     round12ArmFailureCleanupAndGrowthCap();
     round13ConcurrencyAndPrepareFinalizeSafety();
     round14PublishEpochAndClearDeserializeRace();
+    round17SinglePnmrDuplicateAndOverlapRejection();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

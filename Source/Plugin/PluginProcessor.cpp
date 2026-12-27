@@ -3177,9 +3177,6 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
             self->araRenderPendingRerun.store(false);
           }
         };
-        auto *renderedProject = controller != nullptr ? controller->getProject()
-                                                     : nullptr;
-
 #if JucePlugin_Enable_ARA
         PitchNetAudioModification *modToNotify = nullptr;
         if (renderActiveAraRegion) {
@@ -3194,6 +3191,8 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
               return; // The host split/replaced this project's note and audio data.
             }
 
+            auto *renderedProject =
+                controller != nullptr ? controller->getProject() : nullptr;
             if (success && renderedProject && renderRegionKey.isNotEmpty()) {
               auto *mmRender =
                   juce::MessageManager::getInstanceWithoutCreating();
@@ -3334,23 +3333,27 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
         } else
 #endif
         {
-          if (success && renderedProject) {
+          if (success) {
             const juce::ScopedLock psl(self->processorStateLock);
             if (self->stateRestoreGeneration.load(std::memory_order_acquire) !=
                 renderRestoreGen) {
               clearPendingFlag();
               return;
             }
-            renderedProject->getAudioData().timelineOffsetSeconds =
-                self->araAnalysisTimelineOffsetSeconds.load(
-                    std::memory_order_acquire);
-            self->araAnalysisProjectSnapshot =
-                std::make_unique<Project>(*renderedProject);
-            self->updateHeadlessAudioSnapshot(
-                self->araAnalysisProjectSnapshot.get());
-            self->invalidateAraAnalysisProjectJson();
-            self->araAnalysisReady.store(true, std::memory_order_release);
-            self->publishPersistentProjectSnapshot(*renderedProject);
+            auto *renderedProject =
+                controller != nullptr ? controller->getProject() : nullptr;
+            if (renderedProject != nullptr) {
+              renderedProject->getAudioData().timelineOffsetSeconds =
+                  self->araAnalysisTimelineOffsetSeconds.load(
+                      std::memory_order_acquire);
+              self->araAnalysisProjectSnapshot =
+                  std::make_unique<Project>(*renderedProject);
+              self->updateHeadlessAudioSnapshot(
+                  self->araAnalysisProjectSnapshot.get());
+              self->invalidateAraAnalysisProjectJson();
+              self->araAnalysisReady.store(true, std::memory_order_release);
+              self->publishPersistentProjectSnapshot(*renderedProject);
+            }
           }
           if (target != nullptr)
             return;
@@ -3545,7 +3548,12 @@ bool PitchNetAudioProcessor::projectHasRegionEdits(const Project &project) {
 }
 #endif
 const Project *PitchNetAudioProcessor::projectForPersistentState() const {
-  if (mainComponent) {
+  if (pendingEmptyProjectClearGen.load(std::memory_order_acquire) != 0)
+    return nullptr;
+
+  auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+  const bool onMsgThread = mm != nullptr && mm->isThisTheMessageThread();
+  if (onMsgThread && mainComponent) {
     if (auto *project = mainComponent->getProject())
       return project;
   }
@@ -3553,7 +3561,8 @@ const Project *PitchNetAudioProcessor::projectForPersistentState() const {
   if (araAnalysisProjectSnapshot)
     return araAnalysisProjectSnapshot.get();
 
-  if (araAnalysisController && araAnalysisController->getProject())
+  if (onMsgThread && araAnalysisController &&
+      araAnalysisController->getProject())
     return araAnalysisController->getProject();
 
   return nullptr;
@@ -3973,14 +3982,21 @@ void PitchNetAudioProcessor::setMainComponent(IMainView *mc) {
   }
 #endif
   if (mainComponent != nullptr && mainComponent != mc) {
-    if (auto *project = mainComponent->getProject())
-      updateProjectStateFromEditor(*project);
-    viewportState = mainComponent->getViewportState();
+    const bool emptyClearPending =
+        pendingEmptyProjectClearGen.load(std::memory_order_acquire) != 0;
+    if (emptyClearPending) {
+      auto displaced = mainComponent->exchangeProject(nullptr);
+      juce::ignoreUnused(displaced);
+    } else {
+      if (auto *project = mainComponent->getProject())
+        updateProjectStateFromEditor(*project);
+      viewportState = mainComponent->getViewportState();
 #if JucePlugin_Enable_ARA
-    if (canvasShowsActiveAraRegion && activeRegionKey.isNotEmpty())
-      araRegions[activeRegionKey].project =
-          mainComponent->exchangeProject(nullptr);
+      if (canvasShowsActiveAraRegion && activeRegionKey.isNotEmpty())
+        araRegions[activeRegionKey].project =
+            mainComponent->exchangeProject(nullptr);
 #endif
+    }
     mainComponent->bindUndoManager(nullptr);
     mainComponent->bindBackendController(nullptr);
   }
@@ -4279,6 +4295,12 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
       lastCommittedReplaceBatchId = 0;
       araAnalysisLoading.store(false, std::memory_order_release);
     }
+    araRenderPendingRerun.store(false, std::memory_order_release);
+    regionCanvasRenderPendingRerun.store(false, std::memory_order_release);
+    for (auto &[modKey, modRender] : modificationRenders) {
+      juce::ignoreUnused(modKey);
+      modRender.pending.store(false, std::memory_order_release);
+    }
     if (araAnalysisController) {
       araAnalysisController->requestCancelLoading();
       if (auto *s = araAnalysisController->getIncrementalSynth())
@@ -4300,8 +4322,17 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
     auto *mmClear = juce::MessageManager::getInstanceWithoutCreating();
     const bool onMsgThreadClear =
         mmClear != nullptr && mmClear->isThisTheMessageThread();
-    if (onMsgThreadClear && araAnalysisController)
-      araAnalysisController->setProject(nullptr);
+    if (onMsgThreadClear) {
+      if (araAnalysisController)
+        araAnalysisController->setProject(nullptr);
+      if (regionCanvasController)
+        regionCanvasController->setProject(nullptr);
+      for (auto &[modKey, modRender] : modificationRenders) {
+        juce::ignoreUnused(modKey);
+        if (modRender.controller)
+          modRender.controller->setProject(nullptr);
+      }
+    }
     if (wasArmedBeforeClear) {
       if (onMsgThreadClear) {
         disarmCaptureUi();
@@ -4466,13 +4497,12 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
           } else {
             if (!hasEditorOpenAtomic())
               realtimeProcessor.setProject(nullptr);
-            if (seenPendingTakeTrailer || restoredMultiRegions) {
-              pendingEmptyProjectClearGen.store(
-                  stateRestoreGeneration.load(std::memory_order_acquire),
-                  std::memory_order_release);
-            } else if (mmEmpty != nullptr) {
-              const auto restoreGen =
-                  stateRestoreGeneration.load(std::memory_order_acquire);
+            const auto restoreGen =
+                stateRestoreGeneration.load(std::memory_order_acquire);
+            pendingEmptyProjectClearGen.store(restoreGen,
+                                              std::memory_order_release);
+            if (!seenPendingTakeTrailer && !restoredMultiRegions &&
+                mmEmpty != nullptr) {
               juce::MessageManager::callAsync(
                   [gate = lifetimeGate, restoreGen]() {
                     if (!gate || !gate->alive.load(std::memory_order_acquire))
@@ -4486,6 +4516,9 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
                             std::memory_order_acquire) != restoreGen)
                       return;
                     const juce::ScopedLock psl(self->processorStateLock);
+                    self->pendingEmptyProjectClearGen.store(
+                        0, std::memory_order_release);
+                    self->araAnalysisProjectSnapshot.reset();
                     if (self->araAnalysisController)
                       self->araAnalysisController->setProject(nullptr);
                     if (self->mainComponent != nullptr) {
@@ -4604,9 +4637,11 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
       } else {
         if (!hasEditorOpenAtomic())
           realtimeProcessor.setProject(nullptr);
+        const auto restoreGen =
+            stateRestoreGeneration.load(std::memory_order_acquire);
+        pendingEmptyProjectClearGen.store(restoreGen,
+                                          std::memory_order_release);
         if (mmJson != nullptr) {
-          const auto restoreGen =
-              stateRestoreGeneration.load(std::memory_order_acquire);
           juce::MessageManager::callAsync([gate = lifetimeGate, restoreGen]() {
             if (!gate || !gate->alive.load(std::memory_order_acquire))
               return;
@@ -4619,6 +4654,9 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
                 restoreGen)
               return;
             const juce::ScopedLock psl(self->processorStateLock);
+            self->pendingEmptyProjectClearGen.store(
+                0, std::memory_order_release);
+            self->araAnalysisProjectSnapshot.reset();
             if (self->araAnalysisController)
               self->araAnalysisController->setProject(nullptr);
             if (self->mainComponent != nullptr) {
