@@ -27,7 +27,7 @@ class SharedNoteSummaryBus
 {
 public:
     SharedNoteSummaryBus() = default;
-    ~SharedNoteSummaryBus() = default;
+    ~SharedNoteSummaryBus();
 
     static SharedNoteSummaryBus& getInstance();
 
@@ -44,7 +44,7 @@ public:
         ScopedListener& operator=(ScopedListener&& other) noexcept;
 
         void reset();
-        bool isActive() const noexcept { return bus != nullptr && record != nullptr; }
+        bool isActive() const noexcept { return lifetime != nullptr && record != nullptr; }
 
     private:
         friend class SharedNoteSummaryBus;
@@ -53,15 +53,23 @@ public:
             std::recursive_mutex execMutex;
             std::atomic<bool> alive{true};
             std::atomic<bool> pending{false};
-            std::function<void()> callback;
+            std::shared_ptr<const std::function<void()>> callback;
         };
 
-        ScopedListener(SharedNoteSummaryBus* busIn, std::shared_ptr<Record> recordIn) noexcept
-            : bus(busIn), record(std::move(recordIn))
+        struct BusLifetime
+        {
+            std::mutex mutex;
+            bool alive = true;
+            SharedNoteSummaryBus* bus = nullptr;
+        };
+
+        ScopedListener(std::shared_ptr<BusLifetime> lifetimeIn,
+                       std::shared_ptr<Record> recordIn) noexcept
+            : lifetime(std::move(lifetimeIn)), record(std::move(recordIn))
         {
         }
 
-        SharedNoteSummaryBus* bus = nullptr;
+        std::shared_ptr<BusLifetime> lifetime;
         std::shared_ptr<Record> record;
     };
 
@@ -83,6 +91,12 @@ private:
     void removeListenerRecord(const std::shared_ptr<ScopedListener::Record>& record);
     void notifyListeners(std::vector<std::shared_ptr<ScopedListener::Record>> targets);
 
+    std::shared_ptr<ScopedListener::BusLifetime> lifetimeToken =
+        [this]() {
+            auto token = std::make_shared<ScopedListener::BusLifetime>();
+            token->bus = this;
+            return token;
+        }();
     mutable std::mutex busMutex;
     std::map<juce::String, std::shared_ptr<const SharedTrackSnapshot>> snapshots;
     std::vector<std::shared_ptr<ScopedListener::Record>> listeners;

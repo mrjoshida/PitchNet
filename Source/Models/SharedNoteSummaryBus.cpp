@@ -11,15 +11,21 @@ SharedNoteSummaryBus& SharedNoteSummaryBus::getInstance()
     return instance;
 }
 
+SharedNoteSummaryBus::~SharedNoteSummaryBus()
+{
+    std::lock_guard<std::mutex> lifeLock(lifetimeToken->mutex);
+    lifetimeToken->alive = false;
+    lifetimeToken->bus = nullptr;
+}
+
 SharedNoteSummaryBus::ScopedListener::~ScopedListener()
 {
     reset();
 }
 
 SharedNoteSummaryBus::ScopedListener::ScopedListener(ScopedListener&& other) noexcept
-    : bus(other.bus), record(std::move(other.record))
+    : lifetime(std::move(other.lifetime)), record(std::move(other.record))
 {
-    other.bus = nullptr;
 }
 
 SharedNoteSummaryBus::ScopedListener&
@@ -28,28 +34,30 @@ SharedNoteSummaryBus::ScopedListener::operator=(ScopedListener&& other) noexcept
     if (this != &other)
     {
         reset();
-        bus = other.bus;
+        lifetime = std::move(other.lifetime);
         record = std::move(other.record);
-        other.bus = nullptr;
     }
     return *this;
 }
 
 void SharedNoteSummaryBus::ScopedListener::reset()
 {
-    auto* targetBus = bus;
+    auto targetLifetime = std::move(lifetime);
     auto targetRecord = std::move(record);
-    bus = nullptr;
 
     if (!targetRecord)
         return;
 
     targetRecord->alive.store(false, std::memory_order_release);
-    if (targetBus != nullptr)
-        targetBus->removeListenerRecord(targetRecord);
+    if (targetLifetime)
+    {
+        std::lock_guard<std::mutex> lifeLock(targetLifetime->mutex);
+        if (targetLifetime->alive && targetLifetime->bus != nullptr)
+            targetLifetime->bus->removeListenerRecord(targetRecord);
+    }
 
     std::lock_guard<std::recursive_mutex> execLock(targetRecord->execMutex);
-    targetRecord->callback = nullptr;
+    targetRecord->callback.reset();
 }
 
 SharedNoteSummaryBus::ScopedListener
@@ -59,12 +67,12 @@ SharedNoteSummaryBus::addListener(std::function<void()> callback)
         return {};
 
     auto rec = std::make_shared<ScopedListener::Record>();
-    rec->callback = std::move(callback);
+    rec->callback = std::make_shared<const std::function<void()>>(std::move(callback));
     {
         std::lock_guard<std::mutex> lock(busMutex);
         listeners.push_back(rec);
     }
-    return ScopedListener(this, std::move(rec));
+    return ScopedListener(lifetimeToken, std::move(rec));
 }
 
 void SharedNoteSummaryBus::removeListenerRecord(
@@ -237,8 +245,9 @@ void SharedNoteSummaryBus::notifyListeners(
                 dispatched = juce::MessageManager::callAsync([rec]() {
                     rec->pending.store(false, std::memory_order_release);
                     std::lock_guard<std::recursive_mutex> execLock(rec->execMutex);
-                    if (rec->alive.load(std::memory_order_acquire) && rec->callback)
-                        rec->callback();
+                    auto fn = rec->callback;
+                    if (rec->alive.load(std::memory_order_acquire) && fn && *fn)
+                        (*fn)();
                 });
             }
             catch (...)
@@ -251,8 +260,9 @@ void SharedNoteSummaryBus::notifyListeners(
         else
         {
             std::lock_guard<std::recursive_mutex> execLock(rec->execMutex);
-            if (rec->alive.load(std::memory_order_acquire) && rec->callback)
-                rec->callback();
+            auto fn = rec->callback;
+            if (rec->alive.load(std::memory_order_acquire) && fn && *fn)
+                (*fn)();
         }
     }
 }

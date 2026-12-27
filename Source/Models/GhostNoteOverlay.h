@@ -220,7 +220,8 @@ inline SharedTrackSnapshot buildTrackSnapshotFromProject(
     const juce::String& trackName,
     double timelineOffsetSeconds,
     std::optional<juce::Colour> hostColour = std::nullopt,
-    bool isStub = false)
+    bool isStub = false,
+    std::optional<std::pair<double, double>> clipHostSpan = std::nullopt)
 {
     SharedTrackSnapshot snap;
     snap.instanceId = instanceId;
@@ -241,6 +242,13 @@ inline SharedTrackSnapshot buildTrackSnapshotFromProject(
         snap.keyMode = project.getScaleMode();
 
     const double safeOffset = std::isfinite(timelineOffsetSeconds) ? timelineOffsetSeconds : 0.0;
+    const auto clampToClip = [&](double& start, double& end) -> bool {
+        if (!clipHostSpan.has_value())
+            return end > start;
+        start = std::max(start, clipHostSpan->first);
+        end = std::min(end, clipHostSpan->second);
+        return end > start;
+    };
 
     if (const auto take = project.getPolyphonicTake(); take != nullptr && take->hasAnalysis())
     {
@@ -254,27 +262,35 @@ inline SharedTrackSnapshot buildTrackSnapshotFromProject(
                 const auto map = polyphonic::stretchMap(analysis, idx, edit);
                 const double lastOut =
                     map.cuts() ? map.end + 1.0 : map.outputFrame(note.endFrame + 1.0);
-                const double start =
+                double start =
                     analysis.frameToSeconds(note.startFrame) + edit.timeOffsetSeconds + safeOffset;
-                const double end =
+                double end =
                     analysis.frameToSeconds(lastOut) + edit.timeOffsetSeconds + safeOffset;
+                if (!std::isfinite(start) || !std::isfinite(end) || !clampToClip(start, end))
+                    return;
                 const double dur = end - start;
                 const float midi = note.medianMidi() + edit.semitones;
-                if (std::isfinite(start) && std::isfinite(dur) && dur > 0.0 && std::isfinite(midi))
+                if (std::isfinite(dur) && dur > 0.0 && std::isfinite(midi))
                     snap.notes.push_back({start, dur, midi, false});
             });
     }
 
-    for (const auto& note : project.getNotes())
+    else
     {
-        if (note.isRest())
-            continue;
-        const double start = static_cast<double>(framesToSeconds(note.getVisualStartFrame())) + safeOffset;
-        const double dur = static_cast<double>(framesToSeconds(note.getVisualDurationFrames()));
-        const float midi = note.getAdjustedMidiNote();
-        if (!std::isfinite(start) || !std::isfinite(dur) || dur <= 0.0 || !std::isfinite(midi))
-            continue;
-        snap.notes.push_back({start, dur, midi, isGhostNoteBreathOrSibilant(project, note)});
+        for (const auto& note : project.getNotes())
+        {
+            if (note.isRest())
+                continue;
+            double start = static_cast<double>(framesToSeconds(note.getVisualStartFrame())) + safeOffset;
+            double end = static_cast<double>(framesToSeconds(note.getVisualEndFrame())) + safeOffset;
+            if (!std::isfinite(start) || !std::isfinite(end) || !clampToClip(start, end))
+                continue;
+            const double dur = end - start;
+            const float midi = note.getAdjustedMidiNote();
+            if (!std::isfinite(dur) || dur <= 0.0 || !std::isfinite(midi))
+                continue;
+            snap.notes.push_back({start, dur, midi, isGhostNoteBreathOrSibilant(project, note)});
+        }
     }
 
     normalizeSnapshotNotes(snap);

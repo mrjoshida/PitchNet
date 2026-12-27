@@ -312,6 +312,8 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
   araRegistration->processor = this;
 #endif
   captureTakeLauncher.callback = [this] { handleCaptureTakeLauncher(); };
+  ghostPublishTarget = std::make_shared<GhostPublishTarget>();
+  ghostPublishTarget->owner = this;
   ipcBridge = std::make_unique<pitchnet::ipc::ProcessorIpcBridge>(*this);
   ipcBridge->start();
   CAPTURE_DIAG("processor created this=" + CAPTURE_DIAG_ID(this) + " host=" +
@@ -3050,6 +3052,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
 #endif
     if (mainComponent)
       mainComponent->bindUndoManager(undoManager.get());
+    removeGhostNoteSummary();
     if (ipcBridge)
       ipcBridge->refreshDescriptorAsync();
   };
@@ -3512,6 +3515,7 @@ void PitchNetAudioProcessor::updateActiveAraRegionProperties(
              it != araRegions.end() && it->second.project) {
     stampRegionSpanInModificationTime(*it->second.project, region);
   }
+  publishGhostNoteSummaryAsync();
 }
 
 bool PitchNetAudioProcessor::isAraCanvasWorkerRunning() const {
@@ -4678,33 +4682,40 @@ void PitchNetAudioProcessor::removeGhostNoteSummary() {
 }
 
 void PitchNetAudioProcessor::publishGhostNoteSummaryAsync() {
-  auto aliveFlag = ghostPublishAlive;
-  if (!aliveFlag || !aliveFlag->load(std::memory_order_acquire))
+  std::shared_ptr<GhostPublishTarget> target;
+  {
+    const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+    target = ghostPublishTarget;
+  }
+  if (!target || !target->alive.load(std::memory_order_acquire))
     return;
-  if (ghostPublishPending.exchange(true, std::memory_order_acq_rel))
+  if (target->pending.exchange(true, std::memory_order_acq_rel))
     return;
   auto *mm = juce::MessageManager::getInstanceWithoutCreating();
   if (mm == nullptr) {
-    ghostPublishPending.store(false, std::memory_order_release);
+    target->pending.store(false, std::memory_order_release);
     return;
   }
   bool dispatched = false;
   try {
-    dispatched = juce::MessageManager::callAsync([this, aliveFlag]() {
-      if (!aliveFlag->load(std::memory_order_acquire))
+    dispatched = juce::MessageManager::callAsync([target]() {
+      std::lock_guard<std::mutex> execLock(target->execMutex);
+      target->pending.store(false, std::memory_order_release);
+      if (!target->alive.load(std::memory_order_acquire) ||
+          target->owner == nullptr)
         return;
-      ghostPublishPending.store(false, std::memory_order_release);
-      publishGhostNoteSummary();
+      target->owner->publishGhostNoteSummary();
     });
   } catch (...) {
     dispatched = false;
   }
   if (!dispatched)
-    ghostPublishPending.store(false, std::memory_order_release);
+    target->pending.store(false, std::memory_order_release);
 }
 
 void PitchNetAudioProcessor::publishGhostNoteSummary() {
-  if (!ghostPublishAlive->load(std::memory_order_acquire))
+  if (!ghostPublishTarget ||
+      !ghostPublishTarget->alive.load(std::memory_order_acquire))
     return;
 
 #if JucePlugin_Enable_ARA
@@ -4719,12 +4730,11 @@ void PitchNetAudioProcessor::publishGhostNoteSummary() {
 
   const Project *project = nullptr;
   double timelineOffsetSeconds = 0.0;
+  std::optional<std::pair<double, double>> clipHostSpan;
 #if JucePlugin_Enable_ARA
   const bool nonRegionFallback =
       mainComponent != nullptr && mainComponent->getProject() != nullptr &&
       !canvasShowsActiveAraRegion;
-#else
-  const bool nonRegionFallback = false;
 #endif
 
   if (mainComponent != nullptr && mainComponent->getProject() != nullptr) {
@@ -4773,6 +4783,8 @@ void PitchNetAudioProcessor::publishGhostNoteSummary() {
   if (!nonRegionFallback && activeModification != nullptr) {
     const auto span = activeRegionSpanInModificationTime();
     timelineOffsetSeconds = activeRegionStartSeconds - span.first;
+    if (activeRegionEndSeconds > activeRegionStartSeconds)
+      clipHostSpan = {activeRegionStartSeconds, activeRegionEndSeconds};
   }
 #endif
 
@@ -4787,7 +4799,8 @@ void PitchNetAudioProcessor::publishGhostNoteSummary() {
     trackName = project->getName().isNotEmpty() ? project->getName() : "PitchNet";
 
   auto snapshot = pitchnet::ghost::buildTrackSnapshotFromProject(
-      *project, instanceUuid, trackName, timelineOffsetSeconds, trackColour, false);
+      *project, instanceUuid, trackName, timelineOffsetSeconds, trackColour, false,
+      clipHostSpan);
   pitchnet::ghost::SharedNoteSummaryBus::getInstance().publishSnapshot(
       std::move(snapshot));
 }
@@ -4860,7 +4873,18 @@ void PitchNetAudioProcessor::didBindToARA() noexcept {
 }
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
-  ghostPublishAlive->store(false, std::memory_order_release);
+  {
+    std::shared_ptr<GhostPublishTarget> target;
+    {
+      const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+      target = ghostPublishTarget;
+    }
+    if (target) {
+      target->alive.store(false, std::memory_order_release);
+      std::lock_guard<std::mutex> execLock(target->execMutex);
+      target->owner = nullptr;
+    }
+  }
   removeGhostNoteSummary();
 
   // Detach from the shared ARA document controller BEFORE tearing down ipcBridge
@@ -4915,7 +4939,18 @@ void PitchNetAudioProcessor::publishPersistentProjectSnapshot(
     const Project &) {}
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
-  ghostPublishAlive->store(false, std::memory_order_release);
+  {
+    std::shared_ptr<GhostPublishTarget> target;
+    {
+      const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+      target = ghostPublishTarget;
+    }
+    if (target) {
+      target->alive.store(false, std::memory_order_release);
+      std::lock_guard<std::mutex> execLock(target->execMutex);
+      target->owner = nullptr;
+    }
+  }
   removeGhostNoteSummary();
   ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();

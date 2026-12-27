@@ -398,7 +398,7 @@ void ToolbarComponent::resized()
         else
         {
             referenceTrackButton.setVisible(true);
-            referenceTrackButton.setCompactLabel(available < 86);
+            referenceTrackButton.setCompactLabel(available < 86, false);
             const int refW = juce::jmin(available, referenceTrackButton.getPreferredWidth());
             referenceTrackButton.setBounds(maxRight - refW,
                                            capsuleY + (capsuleH - 26) / 2,

@@ -17,7 +17,7 @@ public:
     void setSiblings(std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> nextSiblings);
     void setSelectedIds(std::set<juce::String> nextSelected);
     void setShowIntervalBadges(bool show);
-    void setCompactLabel(bool compact);
+    void setCompactLabel(bool compact, bool notify = true);
 
     const std::set<juce::String>& getSelectedIds() const noexcept { return selectedIds; }
     bool getShowIntervalBadges() const noexcept { return showIntervalBadges; }
@@ -34,7 +34,7 @@ public:
     std::function<void()> onPreferredWidthChanged;
 
 private:
-    void refreshLabel();
+    void refreshLabel(bool notify = true);
 
     std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> siblings;
     std::set<juce::String> selectedIds;

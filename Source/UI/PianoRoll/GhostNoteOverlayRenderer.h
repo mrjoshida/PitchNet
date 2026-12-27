@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 class GhostNoteOverlayRenderer
@@ -33,7 +35,8 @@ public:
     void drawIntervalBadges(juce::Graphics& g,
                             const CoordinateMapper& mapper,
                             const Project& activeProject,
-                            const juce::Rectangle<int>& mainArea) const;
+                            const juce::Rectangle<int>& mainArea,
+                            std::optional<std::pair<double, double>> activeClipSpanProject = std::nullopt) const;
 
 private:
     struct GhostLayerKey

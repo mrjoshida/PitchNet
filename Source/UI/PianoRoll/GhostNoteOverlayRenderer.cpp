@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -74,14 +75,29 @@ void GhostNoteOverlayRenderer::drawGhostNotes(
         return;
     }
 
-    const float physicalScale =
-        juce::jlimit(1.0f, 3.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
-    const double scrollX = mapper.getScrollX();
-    const double scrollY = mapper.getScrollY();
+    const float rawScale = g.getInternalContext().getPhysicalPixelScaleFactor();
+    const float boundedScale = std::isfinite(rawScale)
+                                   ? juce::jlimit(1.0f, 3.0f, rawScale)
+                                   : 1.0f;
+    const float maxAxisDim = 4096.0f;
+    const float maxPixels = 16777216.0f;
+    const float wF = static_cast<float>(mainArea.getWidth());
+    const float hF = static_cast<float>(mainArea.getHeight());
+    float physicalScale = boundedScale;
+    if (wF * physicalScale > maxAxisDim)
+        physicalScale = maxAxisDim / wF;
+    if (hF * physicalScale > maxAxisDim)
+        physicalScale = std::min(physicalScale, maxAxisDim / hF);
+    if (wF * hF * physicalScale * physicalScale > maxPixels)
+        physicalScale = std::min(physicalScale, std::sqrt(maxPixels / (wF * hF)));
+    physicalScale = std::max(0.25f, physicalScale);
+
+    const double originScrollX = std::trunc(mapper.getScrollX());
+    const double originScrollY = std::trunc(mapper.getScrollY());
 
     GhostLayerKey key;
-    key.scrollX = scrollX;
-    key.scrollY = scrollY;
+    key.scrollX = originScrollX;
+    key.scrollY = originScrollY;
     key.displayOffset = mapper.getTimelineDisplayOffset();
     key.pixelsPerSecond = mapper.getPixelsPerSecond();
     key.pixelsPerSemitone = mapper.getPixelsPerSemitone();
@@ -93,17 +109,18 @@ void GhostNoteOverlayRenderer::drawGhostNotes(
     if (!ghostLayer.isValid() || !(key == cachedKey))
     {
         cachedKey = key;
-        const int imgW = std::max(1, static_cast<int>(std::ceil(static_cast<float>(key.width) * physicalScale)));
-        const int imgH = std::max(1, static_cast<int>(std::ceil(static_cast<float>(key.height) * physicalScale)));
+        ghostLayer = {};
+        const int imgW = juce::jlimit(1, 4096, static_cast<int>(std::ceil(wF * physicalScale)));
+        const int imgH = juce::jlimit(1, 4096, static_cast<int>(std::ceil(hF * physicalScale)));
         ghostLayer = juce::Image(juce::Image::ARGB, imgW, imgH, true);
         ++cacheRebuildCount;
 
         juce::Graphics lg(ghostLayer);
         lg.addTransform(juce::AffineTransform::scale(physicalScale));
 
-        const double visibleHostStart = mapper.projectToTimeline(scrollX / key.pixelsPerSecond);
+        const double visibleHostStart = mapper.projectToTimeline(originScrollX / key.pixelsPerSecond);
         const double visibleHostEnd =
-            mapper.projectToTimeline((scrollX + static_cast<double>(key.width)) / key.pixelsPerSecond);
+            mapper.projectToTimeline((originScrollX + static_cast<double>(key.width)) / key.pixelsPerSecond);
         const float noteH = key.pixelsPerSemitone;
         const float corner = std::min(4.0f, noteH * 0.35f);
 
@@ -135,11 +152,11 @@ void GhostNoteOverlayRenderer::drawGhostNotes(
                     continue;
 
                 const float startX = mapper.timeToX(mapper.timelineToProject(note.startHostSeconds)) -
-                                     static_cast<float>(scrollX);
+                                     static_cast<float>(originScrollX);
                 const float endX = mapper.timeToX(mapper.timelineToProject(note.endHostSeconds())) -
-                                   static_cast<float>(scrollX);
+                                   static_cast<float>(originScrollX);
                 const float w = std::max(4.0f, endX - startX);
-                const float y = mapper.midiToY(note.adjustedMidi) - static_cast<float>(scrollY);
+                const float y = mapper.midiToY(note.adjustedMidi) - static_cast<float>(originScrollY);
 
                 const juce::Rectangle<float> rect(startX, y + 0.75f, w, std::max(2.0f, noteH - 1.5f));
                 if (rect.getBottom() < 0.0f || rect.getY() > static_cast<float>(key.height))
@@ -176,8 +193,8 @@ void GhostNoteOverlayRenderer::drawGhostNotes(
     juce::Graphics::ScopedSaveState saved(g);
     g.setOpacity(1.0f);
     g.drawImage(ghostLayer,
-                static_cast<float>(scrollX),
-                static_cast<float>(scrollY),
+                static_cast<float>(originScrollX),
+                static_cast<float>(originScrollY),
                 static_cast<float>(key.width),
                 static_cast<float>(key.height),
                 0, 0,
@@ -189,7 +206,8 @@ void GhostNoteOverlayRenderer::drawIntervalBadges(
     juce::Graphics& g,
     const CoordinateMapper& mapper,
     const Project& activeProject,
-    const juce::Rectangle<int>& mainArea) const
+    const juce::Rectangle<int>& mainArea,
+    std::optional<std::pair<double, double>> activeClipSpanProject) const
 {
     if (!showIntervalBadges || snapshots.empty() || mainArea.isEmpty() ||
         mapper.getPixelsPerSecond() <= 0.0f ||
@@ -198,39 +216,68 @@ void GhostNoteOverlayRenderer::drawIntervalBadges(
         return;
     }
 
-    const double scrollX = mapper.getScrollX();
-    const double scrollY = mapper.getScrollY();
+    const double originScrollX = std::trunc(mapper.getScrollX());
+    const double originScrollY = std::trunc(mapper.getScrollY());
     const float pixelsPerSecond = mapper.getPixelsPerSecond();
     const float noteH = mapper.getPixelsPerSemitone();
-    const double visibleHostStart = mapper.projectToTimeline(scrollX / pixelsPerSecond);
+    const double visibleHostStart = mapper.projectToTimeline(originScrollX / pixelsPerSecond);
     const double visibleHostEnd =
-        mapper.projectToTimeline((scrollX + static_cast<double>(mainArea.getWidth())) / pixelsPerSecond);
+        mapper.projectToTimeline((originScrollX + static_cast<double>(mainArea.getWidth())) / pixelsPerSecond);
 
     std::vector<pitchnet::ghost::GhostNote> activeNotes;
-    activeNotes.reserve(activeProject.getNotes().size());
-    double activeMaxDur = 0.0;
-    for (const auto& note : activeProject.getNotes())
-    {
-        if (note.isRest())
-            continue;
-        if (pitchnet::ghost::isGhostNoteBreathOrSibilant(activeProject, note))
-            continue;
-        const double startHost = mapper.projectToTimeline(
-            static_cast<double>(framesToSeconds(note.getVisualStartFrame())));
-        const double dur = static_cast<double>(framesToSeconds(note.getVisualDurationFrames()));
-        if (!std::isfinite(startHost) || !std::isfinite(dur) || dur <= 0.0)
-            continue;
+    const auto appendActiveNote = [&](double startProject, double endProject, float midi) {
+        if (!std::isfinite(startProject) || !std::isfinite(endProject) || !std::isfinite(midi))
+            return;
+        if (activeClipSpanProject.has_value())
+        {
+            startProject = std::max(startProject, activeClipSpanProject->first);
+            endProject = std::min(endProject, activeClipSpanProject->second);
+        }
+        const double dur = endProject - startProject;
+        if (dur <= 0.0)
+            return;
+        const double startHost = mapper.projectToTimeline(startProject);
         if (startHost + dur <= visibleHostStart || startHost >= visibleHostEnd)
-            continue;
-        const float midi = note.getAdjustedMidiNote();
-        if (!std::isfinite(midi))
-            continue;
-        activeMaxDur = std::max(activeMaxDur, dur);
+            return;
         activeNotes.push_back({startHost, dur, midi, false});
+    };
+
+    if (const auto take = activeProject.getPolyphonicTake(); take != nullptr && take->hasAnalysis())
+    {
+        const auto& analysis = *take->analysis;
+        const auto& edits = activeProject.getPolyphonicEdits();
+        polyphonic::forEachNoteAsEdited(
+            analysis, edits, [&](int, int idx, const polyphonic::NoteEdit& edit) {
+                if (edit.mute || idx < 0 || static_cast<size_t>(idx) >= analysis.notes.size())
+                    return;
+                const auto& note = analysis.notes[static_cast<size_t>(idx)];
+                const auto map = polyphonic::stretchMap(analysis, idx, edit);
+                const double lastOut =
+                    map.cuts() ? map.end + 1.0 : map.outputFrame(note.endFrame + 1.0);
+                const double startProj = analysis.frameToSeconds(note.startFrame) + edit.timeOffsetSeconds;
+                const double endProj = analysis.frameToSeconds(lastOut) + edit.timeOffsetSeconds;
+                appendActiveNote(startProj, endProj, note.medianMidi() + edit.semitones);
+            });
+    }
+    else
+    {
+        activeNotes.reserve(activeProject.getNotes().size());
+        for (const auto& note : activeProject.getNotes())
+        {
+            if (note.isRest() || pitchnet::ghost::isGhostNoteBreathOrSibilant(activeProject, note))
+                continue;
+            appendActiveNote(static_cast<double>(framesToSeconds(note.getVisualStartFrame())),
+                             static_cast<double>(framesToSeconds(note.getVisualEndFrame())),
+                             note.getAdjustedMidiNote());
+        }
     }
 
     if (activeNotes.empty())
         return;
+
+    double activeMaxDur = 0.0;
+    for (const auto& n : activeNotes)
+        activeMaxDur = std::max(activeMaxDur, n.durationSeconds);
 
     std::sort(activeNotes.begin(), activeNotes.end(),
               [](const pitchnet::ghost::GhostNote& a, const pitchnet::ghost::GhostNote& b) {
@@ -239,8 +286,8 @@ void GhostNoteOverlayRenderer::drawIntervalBadges(
 
     const auto badgeFont = AppFont::getFont(10.0f);
     std::vector<juce::Rectangle<float>> placedRects;
-    const float minWorldY = static_cast<float>(scrollY) + 1.0f;
-    const float maxWorldY = static_cast<float>(scrollY + mainArea.getHeight()) - 1.0f;
+    const float minWorldY = static_cast<float>(originScrollY) + 1.0f;
+    const float maxWorldY = static_cast<float>(originScrollY + mainArea.getHeight()) - 1.0f;
 
     for (const auto& snap : snapshots)
     {
@@ -285,7 +332,12 @@ void GhostNoteOverlayRenderer::drawIntervalBadges(
             if (badgeY + badgeH > maxWorldY)
                 continue;
 
-            const float badgeX = startX + 2.0f;
+            const float badgeX = std::max(startX + 2.0f, static_cast<float>(originScrollX) + 2.0f);
+            const float maxBadgeRight = std::min(
+                endX,
+                static_cast<float>(originScrollX) + static_cast<float>(mainArea.getWidth()) - 1.0f);
+            if (badgeX + badgeW > maxBadgeRight)
+                continue;
             const juce::Rectangle<float> pill(badgeX, badgeY, badgeW, badgeH);
 
             bool overlaps = false;

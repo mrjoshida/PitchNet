@@ -1,5 +1,6 @@
 #include "../Source/Audio/BreathSibilanceDetector.h"
 #include "../Source/Models/GhostNoteOverlay.h"
+#include "../Source/Models/PolyphonicTake.h"
 #include "../Source/Models/Project.h"
 #include "../Source/Models/SharedNoteSummaryBus.h"
 #include "../Source/UI/PianoRoll/CoordinateMapper.h"
@@ -293,6 +294,145 @@ int main()
         CHECK(control.getButtonText() == "Reference (1)");
         control.setCompactLabel(true);
         CHECK(control.getButtonText() == "Ref (1)");
+
+        // setCompactLabel(compact, false) updates text without notifying onPreferredWidthChanged
+        int widthNotifyCount = 0;
+        control.onPreferredWidthChanged = [&]() { ++widthNotifyCount; };
+        control.setCompactLabel(false, false);
+        CHECK(control.getButtonText() == "Reference (1)");
+        CHECK(widthNotifyCount == 0);
+        control.setCompactLabel(true, true);
+        CHECK(control.getButtonText() == "Ref (1)");
+        CHECK(widthNotifyCount == 1);
+
+        // activeClipSpanProject hides badges when active notes fall outside the span
+        mapper.setTimelineDisplayOffset(0.0);
+        const auto imgSpanOutside = [&]() {
+            renderer.setSnapshots({ghostSnap});
+            renderer.setShowIntervalBadges(true);
+            juce::Image canvas(juce::Image::ARGB, area.getWidth(), area.getHeight(), true);
+            juce::Graphics g(canvas);
+            g.setOrigin(-static_cast<int>(mapper.getScrollX()),
+                        -static_cast<int>(mapper.getScrollY()));
+            renderer.drawGhostNotes(g, mapper, area);
+            renderer.drawIntervalBadges(g, mapper, activeProject, area, std::make_pair(5.0, 6.0));
+            return canvas;
+        }();
+        CHECK(!imageDiffers(imgNoBadges, imgSpanOutside));
+
+        // Polyphonic active project computes interval badges without monophonic notes
+        {
+            Project polyProject;
+            auto analysis = std::make_shared<polyphonic::Analysis>();
+            analysis->params = polyphonic::Params::forSampleRate(44100.0);
+            analysis->params.hop = 441; // 10 ms per frame for clean alignment
+            polyphonic::Note polyNote;
+            polyNote.id = 0;
+            polyNote.startFrame = 0;
+            polyNote.endFrame = 100;
+            polyNote.f0.assign(101, 261.625565f); // C4
+            polyNote.active = true;
+            analysis->notes.push_back(polyNote);
+            analysis->masks.resize(1);
+            analysis->numFrames = 101;
+            analysis->numSamples = 44541;
+            auto take = std::make_shared<PolyphonicTake>();
+            take->analysis = analysis;
+            take->sourceRate = 44100.0;
+            polyProject.setPolyphonicTake(take);
+
+            auto renderPoly = [&](bool withBadges) -> juce::Image {
+                renderer.setSnapshots({ghostSnap});
+                renderer.setShowIntervalBadges(withBadges);
+                juce::Image canvas(juce::Image::ARGB, area.getWidth(), area.getHeight(), true);
+                juce::Graphics g(canvas);
+                g.setOrigin(-static_cast<int>(mapper.getScrollX()),
+                            -static_cast<int>(mapper.getScrollY()));
+                renderer.drawGhostNotes(g, mapper, area);
+                renderer.drawIntervalBadges(g, mapper, polyProject, area);
+                return canvas;
+            };
+            const auto polyNoBadges = renderPoly(false);
+            const auto polyWithBadges = renderPoly(true);
+            CHECK(imageDiffers(polyNoBadges, polyWithBadges));
+        }
+
+        // Oversized viewport (8000x6000) clamps pixel budget cleanly without crashing
+        {
+            const juce::Rectangle<int> hugeArea(0, 0, 8000, 6000);
+            juce::Image smallTarget(juce::Image::ARGB, 16, 16, true);
+            juce::Graphics hg(smallTarget);
+            renderer.setSnapshots({ghostSnap});
+            renderer.drawGhostNotes(hg, mapper, hugeArea);
+            CHECK(renderer.getCacheRebuildCount() >= 4);
+        }
+    }
+
+    // 7. BusLifetime teardown safety, self-reset callback safety, and clipHostSpan trimming
+    {
+        // Bus destroyed before ScopedListener
+        pitchnet::ghost::SharedNoteSummaryBus::ScopedListener danglingListener;
+        {
+            pitchnet::ghost::SharedNoteSummaryBus tempBus;
+            danglingListener = tempBus.addListener([]() {});
+            CHECK(danglingListener.isActive());
+        }
+        danglingListener.reset();
+        CHECK(!danglingListener.isActive());
+
+        // Callback resets its own ScopedListener synchronously without UAF
+        pitchnet::ghost::SharedNoteSummaryBus syncBus;
+        pitchnet::ghost::SharedNoteSummaryBus::ScopedListener selfResetListener;
+        int selfResetHits = 0;
+        selfResetListener = syncBus.addListener([&]() {
+            ++selfResetHits;
+            selfResetListener.reset();
+        });
+        pitchnet::ghost::SharedTrackSnapshot snap;
+        snap.instanceId = "sync-1";
+        snap.trackName = "Sync";
+        snap.notes.push_back({0.0, 0.5, 60.0f, false});
+        syncBus.publishSnapshot(snap);
+        CHECK(selfResetHits == 1);
+        CHECK(!selfResetListener.isActive());
+        syncBus.publishSnapshot(snap);
+        CHECK(selfResetHits == 1);
+
+        // clipHostSpan trims notes crossing clip boundaries and drops notes outside
+        auto trimProj = makeVocalProject({60.0f, 64.0f, 67.0f});
+        const double noteDur = static_cast<double>(framesToSeconds(40));
+        const double clipStart = 10.0 + noteDur * 0.5;
+        const double clipEnd = 10.0 + noteDur * 1.5;
+        const auto trimmed = pitchnet::ghost::buildTrackSnapshotFromProject(
+            trimProj, "trim-id", "Trimmed", 10.0, std::nullopt, false,
+            std::make_pair(clipStart, clipEnd));
+        CHECK(trimmed.notes.size() == 2);
+        CHECK(std::abs(trimmed.notes[0].startHostSeconds - clipStart) < 1e-4);
+        CHECK(std::abs(trimmed.notes[0].endHostSeconds() - (10.0 + noteDur)) < 1e-4);
+        CHECK(std::abs(trimmed.notes[1].startHostSeconds - (10.0 + noteDur)) < 1e-4);
+        CHECK(std::abs(trimmed.notes[1].endHostSeconds() - clipEnd) < 1e-4);
+        // 3rd note outside clip span is dropped
+
+        // Polyphonic project ignores stale monophonic notes in buildTrackSnapshotFromProject
+        Project mixedProj = makeVocalProject({60.0f, 62.0f});
+        auto analysis = std::make_shared<polyphonic::Analysis>();
+        analysis->params = polyphonic::Params::forSampleRate(44100.0);
+        analysis->params.hop = 441;
+        polyphonic::Note polyNote;
+        polyNote.id = 0;
+        polyNote.startFrame = 10;
+        polyNote.endFrame = 60;
+        polyNote.f0.assign(51, 329.62756f); // E4
+        polyNote.active = true;
+        analysis->notes.push_back(polyNote);
+        analysis->masks.resize(1);
+        auto take = std::make_shared<PolyphonicTake>();
+        take->analysis = analysis;
+        mixedProj.setPolyphonicTake(take);
+        const auto polySnap = pitchnet::ghost::buildTrackSnapshotFromProject(
+            mixedProj, "poly-id", "Poly", 0.0);
+        CHECK(polySnap.notes.size() == 1);
+        CHECK(std::abs(polySnap.notes[0].adjustedMidi - 64.0f) < 0.05f);
     }
 
     std::cout << "GhostNoteOverlayTests passed!\n";

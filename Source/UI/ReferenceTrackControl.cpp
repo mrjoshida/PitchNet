@@ -106,12 +106,12 @@ void ReferenceTrackControl::setShowIntervalBadges(bool show)
     repaint();
 }
 
-void ReferenceTrackControl::setCompactLabel(bool compact)
+void ReferenceTrackControl::setCompactLabel(bool compact, bool notify)
 {
     if (compactLabel == compact)
         return;
     compactLabel = compact;
-    refreshLabel();
+    refreshLabel(notify);
 }
 
 juce::String ReferenceTrackControl::getDisplayLabelForSibling(
@@ -127,7 +127,7 @@ juce::String ReferenceTrackControl::getDisplayLabelForSibling(
     return snap.trackName;
 }
 
-void ReferenceTrackControl::refreshLabel()
+void ReferenceTrackControl::refreshLabel(bool notify)
 {
     int activeSelectedCount = 0;
     juce::StringArray selectedNames;
@@ -157,7 +157,7 @@ void ReferenceTrackControl::refreshLabel()
     }
 
     setButtonText(nextText);
-    if (onPreferredWidthChanged)
+    if (notify && onPreferredWidthChanged)
         onPreferredWidthChanged();
     repaint();
 }

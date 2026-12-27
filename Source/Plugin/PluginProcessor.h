@@ -15,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <limits>
 #include <memory>
@@ -740,9 +741,13 @@ private:
   juce::String instanceUuid = juce::Uuid().toDashedString();
   std::set<juce::String> selectedReferenceTrackIds;
   bool showGhostIntervalBadges = false;
-  std::shared_ptr<std::atomic<bool>> ghostPublishAlive =
-      std::make_shared<std::atomic<bool>>(true);
-  std::atomic<bool> ghostPublishPending{false};
+  struct GhostPublishTarget {
+    std::mutex execMutex;
+    std::atomic<bool> alive{true};
+    std::atomic<bool> pending{false};
+    PitchNetAudioProcessor *owner = nullptr;
+  };
+  std::shared_ptr<GhostPublishTarget> ghostPublishTarget;
   std::atomic<bool> atomicHasEditor{false};
   std::atomic<bool> atomicHasCachedProject{false};
   std::atomic<bool> atomicHasHydratedProject{false};

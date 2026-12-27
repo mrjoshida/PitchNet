@@ -778,9 +778,10 @@ void PianoRollComponent::paint(juce::Graphics &g)
         pitchToolHandles->draw(g);
       }
     }
+    const auto activeSpan = getTrackModeActiveSpan();
     trackClip.reset();
     if (ghostOverlayRenderer && project != nullptr)
-      ghostOverlayRenderer->drawIntervalBadges(g, *coordMapper, *project, mainArea);
+      ghostOverlayRenderer->drawIntervalBadges(g, *coordMapper, *project, mainArea, activeSpan);
   }
 
   if (trackGestureActive && trackBoxSelecting) {
