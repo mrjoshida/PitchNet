@@ -308,7 +308,7 @@ std::uint64_t MultiRegionCaptureManager::allocateGenerationLocked() noexcept
     return ++nextRegionGeneration;
 }
 
-std::uint64_t MultiRegionCaptureManager::transitionControlToIdleNextGen() noexcept
+std::uint64_t MultiRegionCaptureManager::transitionControlToIdleNextGen(std::uint64_t* outPrevCtrl) noexcept
 {
     std::uint64_t ctrl = runtimeControl->captureControl.load(std::memory_order_acquire);
     for (;;)
@@ -319,6 +319,8 @@ std::uint64_t MultiRegionCaptureManager::transitionControlToIdleNextGen() noexce
                                                                  std::memory_order_acq_rel,
                                                                  std::memory_order_acquire))
         {
+            if (outPrevCtrl != nullptr)
+                *outPrevCtrl = ctrl;
             return nextGen;
         }
     }
@@ -359,10 +361,18 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
                                         int maxBlockSize,
                                         int maxCaptureSeconds,
                                         double ringSeconds,
-                                        const std::function<void()>& onAudioIdle)
+                                        const std::function<void()>& onAudioIdle,
+                                        bool* outDrainedFinalized,
+                                        bool* outFinalizedTargeted)
 {
+    if (outDrainedFinalized != nullptr)
+        *outDrainedFinalized = false;
+    if (outFinalizedTargeted != nullptr)
+        *outFinalizedTargeted = false;
     if (!isValidSampleRate(sampleRate))
         return false;
+
+    std::lock_guard<std::mutex> ctrlLock(controlMutex);
 
     const int safeChannels = juce::jlimit(1, kMaxChannels, numChannels);
     const int safeBlockSize = juce::jlimit(64, 1048576, maxBlockSize);
@@ -391,7 +401,9 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
     if (onAudioIdle)
         onAudioIdle();
 
-    transitionControlToIdleNextGen();
+    std::uint64_t prevCtrl = 0;
+    transitionControlToIdleNextGen(&prevCtrl);
+    const bool wasComplete = controlState(prevCtrl) == CaptureState::Complete;
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetRangeActive.store(false, std::memory_order_release);
 
@@ -399,6 +411,15 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
     std::uint64_t preparedEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(regionsMutex);
+
+        if (wasComplete)
+        {
+            drainFifoLocked(nullptr, /*discardAll=*/false, controlGen(prevCtrl));
+            if (outDrainedFinalized != nullptr)
+                *outDrainedFinalized = true;
+            if (outFinalizedTargeted != nullptr)
+                *outFinalizedTargeted = controlTargeted(prevCtrl);
+        }
 
         if (!regions.empty() && isValidSampleRate(captureSampleRate) &&
             !juce::approximatelyEqual(captureSampleRate, sampleRate))
@@ -536,13 +557,35 @@ void MultiRegionCaptureManager::armCapture(bool* outDrainedFinalized,
         *outDrainedFinalized = false;
     if (outFinalizedTargeted != nullptr)
         *outFinalizedTargeted = false;
-    if (controlState(runtimeControl->captureControl.load(std::memory_order_acquire)) == CaptureState::Complete)
-        drainCapturedChunks(nullptr, outDrainedFinalized, outFinalizedTargeted);
-    const std::uint64_t idleGen = transitionControlToIdleNextGen();
+    std::lock_guard<std::mutex> ctrlLock(controlMutex);
+    std::uint64_t prevCtrl = 0;
+    const std::uint64_t idleGen = transitionControlToIdleNextGen(&prevCtrl);
+    const bool wasComplete = controlState(prevCtrl) == CaptureState::Complete;
+    if (wasComplete)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (runtimeControl->captureInFlight.load(std::memory_order_seq_cst) > 0 &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard<std::mutex> lock(regionsMutex);
+            drainFifoLocked(nullptr, /*discardAll=*/false, controlGen(prevCtrl));
+        }
+        if (outDrainedFinalized != nullptr)
+            *outDrainedFinalized = true;
+        if (outFinalizedTargeted != nullptr)
+            *outFinalizedTargeted = controlTargeted(prevCtrl);
+    }
+    else
+    {
+        std::lock_guard<std::mutex> lock(regionsMutex);
+        drainFifoLocked(nullptr, /*discardAll=*/true, idleGen);
+    }
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetRangeActive.store(false, std::memory_order_release);
     lastArmWasTargetedRange.store(false, std::memory_order_release);
-    drainCapturedChunks(nullptr);
     std::uint64_t expected = makeControl(idleGen, CaptureState::Idle, false);
     const std::uint64_t desired = makeControl(idleGen + 1, CaptureState::WaitingForAudio, false);
     runtimeControl->captureControl.compare_exchange_strong(
@@ -561,6 +604,7 @@ bool MultiRegionCaptureManager::armCaptureRange(std::int64_t startSample,
     if (startSample < 0 || endSample <= startSample)
         return false;
 
+    std::lock_guard<std::mutex> ctrlLock(controlMutex);
     const double sr = captureSampleRateAtomic.load(std::memory_order_acquire);
     const std::int64_t maxSpan = maxTotalCapturedSamples.load(std::memory_order_acquire);
     const std::int64_t maxTimeline = maxTimelineSamplesForRate(sr);
@@ -569,15 +613,36 @@ bool MultiRegionCaptureManager::armCaptureRange(std::int64_t startSample,
     if (maxTimeline > 0 && endSample > maxTimeline)
         return false;
 
-    if (controlState(runtimeControl->captureControl.load(std::memory_order_acquire)) == CaptureState::Complete)
-        drainCapturedChunks(nullptr, outDrainedFinalized, outFinalizedTargeted);
-    const std::uint64_t idleGen = transitionControlToIdleNextGen();
+    std::uint64_t prevCtrl = 0;
+    const std::uint64_t idleGen = transitionControlToIdleNextGen(&prevCtrl);
+    const bool wasComplete = controlState(prevCtrl) == CaptureState::Complete;
+    if (wasComplete)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (runtimeControl->captureInFlight.load(std::memory_order_seq_cst) > 0 &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard<std::mutex> lock(regionsMutex);
+            drainFifoLocked(nullptr, /*discardAll=*/false, controlGen(prevCtrl));
+        }
+        if (outDrainedFinalized != nullptr)
+            *outDrainedFinalized = true;
+        if (outFinalizedTargeted != nullptr)
+            *outFinalizedTargeted = controlTargeted(prevCtrl);
+    }
+    else
+    {
+        std::lock_guard<std::mutex> lock(regionsMutex);
+        drainFifoLocked(nullptr, /*discardAll=*/true, idleGen);
+    }
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetStartSample.store(startSample, std::memory_order_release);
     runtimeControl->targetEndSample.store(endSample, std::memory_order_release);
     runtimeControl->targetRangeActive.store(true, std::memory_order_release);
     lastArmWasTargetedRange.store(true, std::memory_order_release);
-    drainCapturedChunks(nullptr);
     std::uint64_t expected = makeControl(idleGen, CaptureState::Idle, false);
     const std::uint64_t desired = makeControl(idleGen + 1, CaptureState::WaitingForAudio, true);
     const bool armed = runtimeControl->captureControl.compare_exchange_strong(
@@ -607,10 +672,14 @@ MultiRegionCaptureManager::getArmedTargetRange() const noexcept
 
 void MultiRegionCaptureManager::stopCapture()
 {
+    std::lock_guard<std::mutex> ctrlLock(controlMutex);
     transitionControlToIdleNextGen();
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetRangeActive.store(false, std::memory_order_release);
-    drainCapturedChunks(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(regionsMutex);
+        drainFifoLocked(nullptr, /*discardAll=*/true, 0);
+    }
 }
 
 void MultiRegionCaptureManager::writeToFifoAudioThread(AudioRuntimeControl& rt,
@@ -1058,6 +1127,7 @@ int MultiRegionCaptureManager::drainCapturedChunks(std::vector<DrainedChunk>* ou
         *outDrainedFinalized = false;
     if (outFinalizedTargeted != nullptr)
         *outFinalizedTargeted = false;
+    std::lock_guard<std::mutex> ctrlLock(controlMutex);
     int result = 0;
     const auto snapCtrl = runtimeControl->captureControl.load(std::memory_order_seq_cst);
     const bool wasComplete = controlState(snapCtrl) == CaptureState::Complete;
@@ -1717,6 +1787,7 @@ std::int64_t MultiRegionCaptureManager::getTotalCapturedSamples() const
 
 void MultiRegionCaptureManager::clearAllRegions()
 {
+    std::lock_guard<std::mutex> ctrlLock(controlMutex);
     transitionControlToIdleNextGen();
     runtimeControl->finalizeRequestGeneration.store(0, std::memory_order_release);
     runtimeControl->targetRangeActive.store(false, std::memory_order_release);
@@ -1904,6 +1975,7 @@ bool MultiRegionCaptureManager::deserializeRegions(juce::InputStream& in)
 
     std::uint64_t nextEpoch = 0;
     {
+        std::lock_guard<std::mutex> ctrlLock(controlMutex);
         std::lock_guard<std::mutex> lock(regionsMutex);
         if (!parsed.empty() && !prepared)
         {

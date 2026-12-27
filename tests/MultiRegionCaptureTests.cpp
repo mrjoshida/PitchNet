@@ -1036,6 +1036,106 @@ void round12ArmFailureCleanupAndGrowthCap()
     }
 }
 
+void round13ConcurrencyAndPrepareFinalizeSafety()
+{
+    // HIGH 2(a): finalizeCapture() before armCapture()/armCaptureRange() preserves finalized take.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(44100.0, 1, 128, 10));
+        mgr.armCapture();
+        mgr.processCaptureBlock(makeConstantBlock(1, 128, 0.3f), true, 0);
+        mgr.processCaptureBlock(makeConstantBlock(1, 128, 0.3f), false);
+        CHECK(mgr.finalizeCapture());
+        bool df = false, dt = true;
+        CHECK(mgr.armCaptureRange(1000, 1256, &df, &dt));
+        CHECK(df && !dt);
+        auto snaps = mgr.getRegionSnapshots();
+        CHECK(snaps.size() == 1);
+        CHECK(snaps[0].startSample == 0 && snaps[0].endSample == 128);
+
+        mgr.processCaptureBlock(makeConstantBlock(1, 128, 0.4f), true, 1000);
+        mgr.processCaptureBlock(makeConstantBlock(1, 128, 0.4f), true, 1128);
+        bool targeted = false;
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(targeted);
+        df = false;
+        dt = false;
+        mgr.armCapture(&df, &dt);
+        CHECK(df && dt);
+        snaps = mgr.getRegionSnapshots();
+        CHECK(snaps.size() == 2);
+        CHECK(snaps[1].startSample == 1000 && snaps[1].endSample == 1256);
+    }
+
+    // M5: prepare() while in CaptureState::Complete drains finalized chunks and resamples them.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(44100.0, 1, 128, 10));
+        CHECK(mgr.armCaptureRange(4410, 4410 + 441)); // 10ms @ 44.1 kHz
+        mgr.processCaptureBlock(makeConstantBlock(1, 441, 0.25f), true, 4410);
+        bool targeted = false;
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(targeted);
+        bool drainedInPrepare = false;
+        bool targetedInPrepare = false;
+        CHECK(mgr.prepare(48000.0, 1, 128, 10, 1.0, nullptr,
+                          &drainedInPrepare, &targetedInPrepare));
+        CHECK(drainedInPrepare && targetedInPrepare);
+        const auto snaps = mgr.getRegionSnapshots();
+        CHECK(snaps.size() == 1);
+        CHECK(std::abs(snaps[0].startSeconds - 0.1) < 0.002);
+        CHECK(std::abs(snaps[0].endSeconds - 0.11) < 0.002);
+        CHECK(std::abs(snaps[0].sampleRate - 48000.0) < 0.5);
+    }
+
+    // HIGH 1 & HIGH 2(b): concurrent audio + drainer + armer stress test.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(8000.0, 1, 64, 60));
+        std::atomic<bool> stop{false};
+        std::thread audioThread([&]() {
+            std::int64_t pos = 0;
+            int iter = 0;
+            auto blk = makeConstantBlock(1, 64, 0.15f);
+            while (!stop.load(std::memory_order_acquire))
+            {
+                mgr.processCaptureBlock(blk, true, pos);
+                pos += 64;
+                if ((++iter % 7) == 0)
+                {
+                    mgr.processCaptureBlock(blk, false);
+                    mgr.finalizeCapture();
+                }
+            }
+        });
+        std::thread drainThread([&]() {
+            while (!stop.load(std::memory_order_acquire))
+                mgr.drainCapturedChunks(nullptr);
+        });
+        std::thread armThread([&]() {
+            int i = 0;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                if ((++i % 2) == 0)
+                    mgr.armCapture();
+                else
+                    mgr.armCaptureRange(static_cast<std::int64_t>((i % 20) * 128),
+                                        static_cast<std::int64_t>((i % 20) * 128 + 256));
+                std::this_thread::yield();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        stop.store(true, std::memory_order_release);
+        audioThread.join();
+        drainThread.join();
+        armThread.join();
+        mgr.drainCapturedChunks(nullptr);
+        const auto snaps = mgr.getRegionSnapshots();
+        for (size_t i = 1; i < snaps.size(); ++i)
+            CHECK(snaps[i].startSample >= snaps[i - 1].endSample);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1062,6 +1162,7 @@ int main()
     round7BudgetSlackShortDropGenBoundsAndDeserializeDisarm();
     round8PrepareRaceGenZeroAndMaxRegionCap();
     round12ArmFailureCleanupAndGrowthCap();
+    round13ConcurrencyAndPrepareFinalizeSafety();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

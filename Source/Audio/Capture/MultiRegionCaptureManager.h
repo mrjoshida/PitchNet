@@ -130,7 +130,9 @@ public:
                  int maxBlockSize,
                  int maxCaptureSeconds = kDefaultMaxCaptureSeconds,
                  double ringSeconds = 4.0,
-                 const std::function<void()>& onAudioIdle = nullptr);
+                 const std::function<void()>& onAudioIdle = nullptr,
+                 bool* outDrainedFinalized = nullptr,
+                 bool* outFinalizedTargeted = nullptr);
 
     // Capture arming/disarming (message thread safe even while processBlock runs).
     void armCapture(bool* outDrainedFinalized = nullptr,
@@ -287,7 +289,7 @@ private:
     {
         return static_cast<CaptureState>(ctrl & 0x3ull);
     }
-    std::uint64_t transitionControlToIdleNextGen() noexcept;
+    std::uint64_t transitionControlToIdleNextGen(std::uint64_t* outPrevCtrl = nullptr) noexcept;
     std::uint64_t allocateGenerationLocked() noexcept;
     void updateAtomicMetricsLocked() noexcept;
     bool waitForAudioIdle(std::chrono::milliseconds timeout) const noexcept;
@@ -322,6 +324,10 @@ private:
     int preparedChannels = 0;
     double captureSampleRate = 44100.0;
     bool prepared = false;
+
+    // Non-audio-thread control mutex serializing prepare/arm/stop/drain/clear/deserialize.
+    // Lock order: controlMutex -> {regionsMutex, publishMutex}. Never acquired on audio thread.
+    mutable std::mutex controlMutex;
 
     // Sparse region map protected by regionsMutex (never acquired on the audio thread).
     mutable std::mutex regionsMutex;

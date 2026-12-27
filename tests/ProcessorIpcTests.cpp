@@ -1567,6 +1567,59 @@ int main()
             auto* formantParam = r12Proc->getAPVTS().getParameter(PitchNetAudioProcessor::PARAM_FORMANT_SHIFT);
             CHECK(pitchParam != nullptr && std::abs(pitchParam->convertFrom0to1(pitchParam->getValue()) - 2.5f) < 0.05f);
             CHECK(formantParam != nullptr && std::abs(formantParam->convertFrom0to1(formantParam->getValue()) - (-1.5f)) < 0.05f);
+
+            // Round 13 (M7 + L13):
+            // - Empty binary state (projectBytes == 0) clears snapshot/project -> region_count == 0.
+            // - Duplicate PNTK trailers stop cleanly without corrupting processor state.
+            {
+                juce::MemoryBlock emptyState;
+                {
+                    juce::MemoryOutputStream out(emptyState, false);
+                    out.writeInt(static_cast<int>(0x504E5053u)); // PNPS
+                    out.writeInt(1);
+                    out.writeInt64(0); // empty parametersXml
+                    out.writeInt64(0); // projectBytes = 0
+                }
+                r12Proc->setStateInformation(emptyState.getData(),
+                                             static_cast<int>(emptyState.getSize()));
+                int emptyRegions = -1;
+                std::atomic<bool> emptyDone{false};
+                std::thread emptyThread([&]() {
+                    httplib::Client cli("127.0.0.1", r12Port);
+                    cli.set_connection_timeout(5, 0);
+                    cli.set_read_timeout(5, 0);
+                    auto st = cli.Get("/state");
+                    if (st && st->status == 200)
+                        emptyRegions = static_cast<int>(parseJson(st->body).getProperty("region_count", -1));
+                    emptyDone.store(true);
+                });
+                waitOnMessageThread([&]() { return emptyDone.load(); }, 5000);
+                emptyThread.join();
+                CHECK(emptyRegions == 0);
+
+                juce::MemoryBlock dupPntk;
+                {
+                    juce::MemoryOutputStream out(dupPntk, false);
+                    out.writeInt(static_cast<int>(0x504E5053u));
+                    out.writeInt(1);
+                    out.writeInt64(0);
+                    out.writeInt64(0);
+                    for (int t = 0; t < 2; ++t)
+                    {
+                        out.writeInt(static_cast<int>(0x504E544Bu)); // PNTK
+                        out.writeInt(1);
+                        out.writeDouble(48000.0);
+                        out.writeDouble(0.0);
+                        out.writeInt(1);
+                        out.writeInt(4);
+                        for (int s = 0; s < 4; ++s)
+                            out.writeFloat(0.1f * static_cast<float>(t + 1));
+                    }
+                }
+                r12Proc->setStateInformation(dupPntk.getData(),
+                                             static_cast<int>(dupPntk.getSize()));
+                CHECK(!r12Proc->isCaptureArmed());
+            }
             r12Proc.reset();
         }
         capDir.deleteRecursively();

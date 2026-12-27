@@ -465,6 +465,7 @@ private:
     }
   };
   CaptureTakeLauncher captureTakeLauncher;
+  CaptureTakeLauncher hostUiSyncUpdater;
 
   struct CaptureDrainTimer : juce::Timer {
     std::function<void()> callback;
@@ -814,6 +815,7 @@ private:
   std::atomic<bool> atomicHasEditor{false};
   std::atomic<bool> atomicHasCachedProject{false};
   std::atomic<bool> atomicHasHydratedProject{false};
+  std::atomic<bool> atomicHasAnalyzedProject{false};
   struct HeadlessAudioSnapshot {
     juce::AudioBuffer<float> waveform;
     int sampleRate = 0;

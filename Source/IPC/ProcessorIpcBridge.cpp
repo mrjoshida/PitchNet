@@ -197,6 +197,7 @@ std::vector<CaptureRegionInfo> ProcessorIpcBridge::getCaptureRegions() const
 
 double ProcessorIpcBridge::getTimelineOffsetSeconds() const
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
 #if JucePlugin_Enable_ARA
     const bool nonRegionFallback =
         processor.mainComponent != nullptr &&
@@ -243,6 +244,7 @@ bool ProcessorIpcBridge::isActiveProjectHydratedForEditing() const
 
 juce::String ProcessorIpcBridge::getActiveRegionKey() const
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
 #if JucePlugin_Enable_ARA
     if (processor.mainComponent != nullptr &&
         processor.mainComponent->getProject() != nullptr &&
@@ -284,6 +286,7 @@ bool ProcessorIpcBridge::hasEditorOpen() const
 
 bool ProcessorIpcBridge::hasAnyHydratedProject() const
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
     if (mm == nullptr || !mm->isThisTheMessageThread())
         return false;
@@ -318,6 +321,7 @@ bool ProcessorIpcBridge::hasAnyHydratedProject() const
 
 juce::String ProcessorIpcBridge::getInstanceRole() const
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
 #if JucePlugin_Enable_ARA
     if (processor.isBoundToARA() &&
         processor.isPlaybackRenderer() &&
