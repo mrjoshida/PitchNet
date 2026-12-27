@@ -421,7 +421,16 @@ file(GLOB PLUGIN_SOURCES
     "Source/Plugin/ARADocumentController.cpp" "Source/Plugin/ARADocumentController.h"
     "Source/Plugin/AraTempoMap.h"
     "Source/Plugin/NonAraCaptureController.cpp" "Source/Plugin/NonAraCaptureController.h"
-    "Source/Plugin/HostCompatibility.cpp" "Source/Plugin/HostCompatibility.h")
+    "Source/Plugin/HostCompatibility.cpp" "Source/Plugin/HostCompatibility.h"
+    "Source/IPC/ProcessorIpcBridge.cpp" "Source/IPC/ProcessorIpcBridge.h")
+
+set(PITCHNET_IPC_SOURCES
+    "Source/IPC/IpcTypes.h"
+    "Source/IPC/IpcBridgeHost.h"
+    "Source/IPC/NoteEditEngine.h"
+    "Source/IPC/NoteEditEngine.cpp"
+    "Source/IPC/HttpControlBridge.h"
+    "Source/IPC/HttpControlBridge.cpp")
 
 target_sources(PitchNet PRIVATE
     Source/Main.cpp
@@ -434,6 +443,7 @@ target_sources(PitchNetPlugin PRIVATE
 # Core/UI libraries (stage 1 modularization)
 add_library(pitchnet_core STATIC ${PITCHNET_CORE_SOURCES})
 add_library(pitchnet_ui STATIC ${PITCHNET_UI_SOURCES})
+add_library(pitchnet_ipc STATIC ${PITCHNET_IPC_SOURCES})
 
 target_include_directories(pitchnet_core PRIVATE ${R8BRAIN_INCLUDE_DIR})
 
@@ -484,6 +494,12 @@ target_link_libraries(pitchnet_ui PUBLIC
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags)
 
+target_link_libraries(pitchnet_ipc PUBLIC
+    pitchnet_core
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_lto_flags)
+target_compile_features(pitchnet_ipc PUBLIC cxx_std_17)
+
 # Enable fast-math for release builds on non-MSVC compilers
 if(NOT MSVC)
     target_compile_options(pitchnet_core PRIVATE $<$<CONFIG:Release>:-ffast-math>)
@@ -507,6 +523,7 @@ target_link_libraries(PitchNet PRIVATE
 
 target_link_libraries(PitchNetPlugin PRIVATE
     pitchnet_ui
+    pitchnet_ipc
     pitchnet_core
     juce::juce_gui_basics
     juce::juce_gui_extra

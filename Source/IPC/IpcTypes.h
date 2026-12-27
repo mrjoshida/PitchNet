@@ -1,0 +1,87 @@
+#pragma once
+
+#include "../JuceHeader.h"
+#include "../Models/Project.h"
+
+namespace pitchnet::ipc
+{
+
+struct InstanceMetadata
+{
+    juce::String uuid;
+    int pid = 0;
+    int port = 0;
+    juce::String trackName = "PitchNet";
+    juce::String format = "Unknown";
+    double sampleRate = 44100.0;
+};
+
+inline juce::String keyRootToName(int root)
+{
+    static constexpr const char* kNames[12] = {
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+    };
+    const int normalized = ((root % 12) + 12) % 12;
+    return kNames[normalized];
+}
+
+inline juce::String scaleModeToString(ScaleMode mode)
+{
+    switch (mode)
+    {
+        case ScaleMode::Major:            return "major";
+        case ScaleMode::Minor:            return "minor";
+        case ScaleMode::Dorian:           return "dorian";
+        case ScaleMode::Phrygian:         return "phrygian";
+        case ScaleMode::Lydian:           return "lydian";
+        case ScaleMode::Mixolydian:       return "mixolydian";
+        case ScaleMode::Locrian:          return "locrian";
+        case ScaleMode::Blues:            return "blues";
+        case ScaleMode::HarmonicMinor:    return "harmonic_minor";
+        case ScaleMode::MelodicMinor:     return "melodic_minor";
+        case ScaleMode::MajorPentatonic:  return "major_pentatonic";
+        case ScaleMode::MinorPentatonic:  return "minor_pentatonic";
+        case ScaleMode::PhrygianDominant: return "phrygian_dominant";
+        case ScaleMode::WholeTone:        return "whole_tone";
+        case ScaleMode::Chromatic:        return "chromatic";
+        case ScaleMode::None:             return "chromatic";
+    }
+    return "chromatic";
+}
+
+inline juce::File getDefaultInstancesDir()
+{
+    const auto envDir = juce::SystemStats::getEnvironmentVariable("PITCHNET_IPC_DIR", {});
+    if (envDir.isNotEmpty())
+        return juce::File(envDir);
+
+#if JUCE_WINDOWS
+    return juce::File::getSpecialLocation(juce::File::tempDirectory)
+        .getChildFile("pitchnet")
+        .getChildFile("instances");
+#else
+    return juce::File("/tmp/pitchnet/instances");
+#endif
+}
+
+inline juce::var metadataToJson(const InstanceMetadata& meta)
+{
+    auto obj = std::make_unique<juce::DynamicObject>();
+    obj->setProperty("uuid", meta.uuid);
+    obj->setProperty("pid", meta.pid);
+    obj->setProperty("port", meta.port);
+    obj->setProperty("track_name", meta.trackName);
+    obj->setProperty("format", meta.format);
+    obj->setProperty("sample_rate", meta.sampleRate);
+    return juce::var(obj.release());
+}
+
+inline juce::var makeErrorJson(const juce::String& message)
+{
+    auto obj = std::make_unique<juce::DynamicObject>();
+    obj->setProperty("ok", false);
+    obj->setProperty("error", message);
+    return juce::var(obj.release());
+}
+
+} // namespace pitchnet::ipc

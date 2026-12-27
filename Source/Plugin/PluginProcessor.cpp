@@ -17,6 +17,7 @@
 #include "ARADocumentController.h"
 #include "AraDiagnostics.h"
 #include "CaptureDiagnostics.h"
+#include "../IPC/ProcessorIpcBridge.h"
 #include "PitchNetAudioModification.h"
 #include "PluginEditor.h"
 #include <cmath>
@@ -307,6 +308,8 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
   araAnalysisController = makeAnalysisController();
   undoManager = std::make_unique<PitchUndoManager>(100);
   captureTakeLauncher.callback = [this] { handleCaptureTakeLauncher(); };
+  ipcBridge = std::make_unique<pitchnet::ipc::ProcessorIpcBridge>(*this);
+  ipcBridge->start();
   CAPTURE_DIAG("processor created this=" + CAPTURE_DIAG_ID(this) + " host=" +
                juce::PluginHostType().getHostDescription() + " wrapper=" +
                juce::AudioProcessor::getWrapperTypeDescription(wrapperType));
@@ -321,6 +324,15 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
 
 const juce::String PitchNetAudioProcessor::getName() const {
   return JucePlugin_Name;
+}
+
+void PitchNetAudioProcessor::updateTrackProperties(
+    const TrackProperties &properties) {
+  if (properties.name.has_value() && properties.name->isNotEmpty()) {
+    hostTrackName = *properties.name;
+    if (ipcBridge)
+      ipcBridge->refreshDescriptorAsync();
+  }
 }
 
 bool PitchNetAudioProcessor::acceptsMidi() const {
@@ -376,6 +388,8 @@ void PitchNetAudioProcessor::prepareToPlay(double sampleRate,
 
   hostSampleRate = sampleRate;
   realtimeProcessor.prepareToPlay(sampleRate, samplesPerBlock);
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 
   // Report zero latency — PitchNet uses pre-computed audio buffers,
   // so output at time T corresponds to input at time T (no analysis delay).
@@ -4528,6 +4542,7 @@ void PitchNetAudioProcessor::didBindToARA() noexcept {
 }
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
+  ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();
   captureTakeLauncher.callback = nullptr;
   CAPTURE_DIAG("processor destroyed this=" + CAPTURE_DIAG_ID(this) +
@@ -4565,6 +4580,7 @@ void PitchNetAudioProcessor::publishPersistentProjectSnapshot(
     const Project &) {}
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
+  ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();
   captureTakeLauncher.callback = nullptr;
   CAPTURE_DIAG("processor destroyed this=" + CAPTURE_DIAG_ID(this) +

@@ -23,6 +23,10 @@ struct PolyphonicRestore;
 class PitchNetDocumentController;
 class PitchNetAudioModification;
 
+namespace pitchnet::ipc {
+class ProcessorIpcBridge;
+}
+
 /**
  * PitchNet Audio Processor
  *
@@ -85,6 +89,7 @@ public:
 
   void getStateInformation(juce::MemoryBlock &destData) override;
   void setStateInformation(const void *data, int sizeInBytes) override;
+  void updateTrackProperties(const TrackProperties &properties) override;
 
   // Mode detection
   bool isARAModeActive() const;
@@ -670,6 +675,10 @@ private:
 
   // Plugin state version for forward/backward compatibility
   static constexpr int PLUGIN_STATE_VERSION = 1;
+
+  friend class pitchnet::ipc::ProcessorIpcBridge;
+  juce::String hostTrackName;
+  std::unique_ptr<pitchnet::ipc::ProcessorIpcBridge> ipcBridge;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PitchNetAudioProcessor)
 };

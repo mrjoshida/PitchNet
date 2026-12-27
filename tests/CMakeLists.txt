@@ -134,3 +134,9 @@ add_executable(ProjectFileUiTests ProjectFileUiTests.cpp)
 target_link_libraries(ProjectFileUiTests PRIVATE pitchnet_ui)
 target_compile_features(ProjectFileUiTests PRIVATE cxx_std_17)
 add_test(NAME ProjectFileUiTests COMMAND ProjectFileUiTests)
+
+add_executable(HttpControlBridgeTests HttpControlBridgeTests.cpp
+    ../Source/UI/PianoRoll/NoteSplitter.cpp)
+target_link_libraries(HttpControlBridgeTests PRIVATE pitchnet_ipc pitchnet_core)
+target_compile_features(HttpControlBridgeTests PRIVATE cxx_std_17)
+add_test(NAME HttpControlBridgeTests COMMAND HttpControlBridgeTests)
