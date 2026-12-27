@@ -185,9 +185,11 @@ bool ProcessorIpcBridge::isActiveProjectHydratedForEditing() const
     auto* project = const_cast<ProcessorIpcBridge*>(this)->getActiveProject();
     if (project == nullptr)
         return false;
-    if (project->isPolyphonic() || project->getPendingPolyphonicRestore() != nullptr)
-        return project->getPolyphonicTake() != nullptr;
     const auto& audio = project->getAudioData();
+    if (project->isPolyphonic() || project->getPendingPolyphonicRestore() != nullptr)
+        return project->getPolyphonicTake() != nullptr &&
+               audio.waveform.getNumSamples() > 0 &&
+               audio.originalWaveform.getNumSamples() > 0;
     return audio.getNumFrames() > 0 &&
            audio.waveform.getNumSamples() > 0 &&
            audio.originalWaveform.getNumSamples() > 0;
@@ -251,7 +253,9 @@ bool ProcessorIpcBridge::hasAnyHydratedProject() const
         const bool isHydrated =
             (entry.second.project->isPolyphonic() ||
              entry.second.project->getPendingPolyphonicRestore() != nullptr)
-            ? (entry.second.project->getPolyphonicTake() != nullptr)
+            ? (entry.second.project->getPolyphonicTake() != nullptr &&
+               audio.waveform.getNumSamples() > 0 &&
+               audio.originalWaveform.getNumSamples() > 0)
             : (audio.getNumFrames() > 0 &&
                audio.waveform.getNumSamples() > 0 &&
                audio.originalWaveform.getNumSamples() > 0);
@@ -505,6 +509,8 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
 {
     if (startSample < 0 || endSample <= startSample)
         return {false, {}, "Invalid sample range."};
+    if (isInteractiveDragActive())
+        return {false, {}, "Cannot trigger capture while an interactive edit is in progress."};
 
 #if JucePlugin_Enable_ARA
     if (processor.araDocumentController != nullptr || processor.isARAModeActive())
@@ -539,7 +545,8 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
         if (processor.araDocumentController == nullptr)
             return {false, {}, "ARA document controller is unavailable."};
 
-        processor.araDocumentController->requestRegionCanvasAnalysis(targetRegion, &processor);
+        if (!processor.araDocumentController->requestRegionCanvasAnalysis(targetRegion, &processor))
+            return {false, {}, "ARA region re-analysis could not be triggered (host editing, worker busy, or samples unavailable)."};
         return {true, "ara_reanalysis_triggered", {}};
     }
 #endif

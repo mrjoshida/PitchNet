@@ -396,6 +396,7 @@ public:
                           float oldProjectCenterIn,
                           float newProjectCenterIn,
                           bool applyCenterIn,
+                          bool applyProjectCenterIn,
                           bool applyDriftIn,
                           juce::String regionKeyIn)
         : hostAlive(std::move(hostAliveIn)),
@@ -405,6 +406,7 @@ public:
           oldProjectCenter(oldProjectCenterIn),
           newProjectCenter(newProjectCenterIn),
           applyCenter(applyCenterIn),
+          applyProjectCenter(applyProjectCenterIn),
           applyDrift(applyDriftIn),
           regionKey(std::move(regionKeyIn))
     {
@@ -461,7 +463,7 @@ private:
         if (!anyMatched)
             return;
 
-        if (applyCenter)
+        if (applyProjectCenter)
             project->setPitchCenter(isRedo ? newProjectCenter : oldProjectCenter);
 
         if (maxFrame < minFrame)
@@ -479,6 +481,7 @@ private:
     float oldProjectCenter = 0.0f;
     float newProjectCenter = 0.0f;
     bool applyCenter = false;
+    bool applyProjectCenter = false;
     bool applyDrift = false;
     juce::String regionKey;
 };
@@ -1262,18 +1265,18 @@ EngineResult NoteEditEngine::applyQuantize(
         if (pcsArr == nullptr)
             return {400, makeErrorJson("Field 'scale_pcs' must be an array of pitch classes (0-11).")};
 
-        if (!pcsArr->isEmpty())
+        if (pcsArr->isEmpty())
+            return {400, makeErrorJson("Field 'scale_pcs' must not be empty.")};
+
+        scaleMask = 0;
+        for (const auto& pcVar : *pcsArr)
         {
-            scaleMask = 0;
-            for (const auto& pcVar : *pcsArr)
-            {
-                juce::int64 pc64 = 0;
-                if (!parseStrictInt64(pcVar, pc64))
-                    return {400, makeErrorJson("Every entry in 'scale_pcs' must be an exact integer 0-11.")};
-                if (pc64 < 0 || pc64 > 11)
-                    return {400, makeErrorJson("Pitch class out of range (expected 0-11): " + juce::String(pc64))};
-                scaleMask |= static_cast<std::uint16_t>(1u << static_cast<int>(pc64));
-            }
+            juce::int64 pc64 = 0;
+            if (!parseStrictInt64(pcVar, pc64))
+                return {400, makeErrorJson("Every entry in 'scale_pcs' must be an exact integer 0-11.")};
+            if (pc64 < 0 || pc64 > 11)
+                return {400, makeErrorJson("Pitch class out of range (expected 0-11): " + juce::String(pc64))};
+            scaleMask |= static_cast<std::uint16_t>(1u << static_cast<int>(pc64));
         }
     }
 
@@ -1317,8 +1320,9 @@ EngineResult NoteEditEngine::applyQuantize(
         entries.push_back(e);
     }
 
+    const bool quantizeAllNotes = !hasNoteIds;
     const float oldProjectCenter = project.getPitchCenter();
-    const float newProjectCenter = hasCenter ? centerStrength : oldProjectCenter;
+    const float newProjectCenter = (hasCenter && quantizeAllNotes) ? centerStrength : oldProjectCenter;
 
     if (!entries.empty())
     {
@@ -1330,6 +1334,7 @@ EngineResult NoteEditEngine::applyQuantize(
             oldProjectCenter,
             newProjectCenter,
             hasCenter,
+            hasCenter && quantizeAllNotes,
             hasDrift,
             context.regionKey);
         action->applyInitial();

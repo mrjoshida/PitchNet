@@ -736,11 +736,19 @@ void runAutomatedSuite()
                     host.undoManager.decorateAction = nullptr;
                 });
 
+                // L24: Empty scale_pcs array must be rejected with 400
+                auto emptyScaleRes = cli.Post("/notes/quantize", "{\"scale_pcs\":[],\"center_pct\":50}", "application/json");
+                CHECK(emptyScaleRes != nullptr && emptyScaleRes->status == 400);
+
                 // C1: Raw TCP keep-alive smuggling + duplicate/signed headers must be rejected
 #if !JUCE_WINDOWS
                 auto sendRawTcp = [port](const std::string& raw) -> std::string {
                     const int sock = ::socket(AF_INET, SOCK_STREAM, 0);
                     CHECK(sock >= 0);
+                    timeval tv{};
+                    tv.tv_sec = 2;
+                    tv.tv_usec = 0;
+                    CHECK(::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
                     sockaddr_in addr{};
                     addr.sin_family = AF_INET;
                     addr.sin_port = htons(static_cast<uint16_t>(port));
@@ -849,11 +857,14 @@ void runAutomatedSuite()
         CHECK(!descriptorFile.existsAsFile());
         CHECK(bridge->start());
         CHECK(descriptorFile.existsAsFile());
+        std::atomic<bool> spamStarted{false};
         std::thread spammer([&]() {
+            spamStarted.store(true);
             for (int j = 0; j < 20; ++j)
                 bridge->refreshDescriptorAsync();
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        while (!spamStarted.load())
+            std::this_thread::yield();
         bridge->stop();
         spammer.join();
         juce::MessageManager::getInstance()->runDispatchLoopUntil(10);

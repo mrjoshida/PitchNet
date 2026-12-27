@@ -275,9 +275,10 @@ private:
     // Current sync state (updated on audio thread)
     SyncState currentState;
 
-    // Atomic state for lock-free UI updates
+    // Atomic state for lock-free UI updates (seqlock-protected for tear-free snapshots)
     struct AtomicSyncState
     {
+        std::atomic<std::uint64_t> seq{0};
         std::atomic<double> sampleRate{44100.0};
         std::atomic<double> positionSeconds{0.0};
         std::atomic<juce::int64> timeInSamples{0};

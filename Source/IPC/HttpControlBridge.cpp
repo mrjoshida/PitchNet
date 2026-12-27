@@ -170,17 +170,40 @@ bool ensureSafePosixDirectory(const juce::File& dir)
     return true;
 }
 
-bool writeTextFilePosixNoFollow(const std::string& tmpPath,
-                                const std::string& finalPath,
+bool writeTextFilePosixNoFollow(const juce::File& dir,
+                                const std::string& tmpName,
+                                const std::string& finalName,
                                 const std::string& contents)
 {
-    struct stat existingSt {};
-    if (::lstat(finalPath.c_str(), &existingSt) == 0 && S_ISLNK(existingSt.st_mode))
+    const auto dirPath = dir.getFullPathName().toStdString();
+    const int dirFd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dirFd < 0)
         return false;
 
-    const int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0)
+    struct stat dirSt {};
+    if (::fstat(dirFd, &dirSt) != 0 ||
+        !S_ISDIR(dirSt.st_mode) ||
+        dirSt.st_uid != ::geteuid() ||
+        (dirSt.st_mode & 0022) != 0)
+    {
+        ::close(dirFd);
         return false;
+    }
+
+    struct stat existingSt {};
+    if (::fstatat(dirFd, finalName.c_str(), &existingSt, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISLNK(existingSt.st_mode))
+    {
+        ::close(dirFd);
+        return false;
+    }
+
+    const int fd = ::openat(dirFd, tmpName.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+    {
+        ::close(dirFd);
+        return false;
+    }
 
     const char* ptr = contents.data();
     std::size_t remaining = contents.size();
@@ -204,16 +227,19 @@ bool writeTextFilePosixNoFollow(const std::string& tmpPath,
 
     if (!writeOk)
     {
-        ::unlink(tmpPath.c_str());
+        ::unlinkat(dirFd, tmpName.c_str(), 0);
+        ::close(dirFd);
         return false;
     }
 
-    if (::rename(tmpPath.c_str(), finalPath.c_str()) != 0)
+    if (::renameat(dirFd, tmpName.c_str(), dirFd, finalName.c_str()) != 0)
     {
-        ::unlink(tmpPath.c_str());
+        ::unlinkat(dirFd, tmpName.c_str(), 0);
+        ::close(dirFd);
         return false;
     }
 
+    ::close(dirFd);
     return true;
 }
 #endif
@@ -255,7 +281,7 @@ bool HttpControlBridge::start()
     }
 
     server = std::make_unique<httplib::Server>();
-    server->new_task_queue = [] { return new httplib::ThreadPool(2, 16); };
+    server->new_task_queue = [] { return new httplib::ThreadPool(4, 16); };
     server->set_read_timeout(1, 0);
     server->set_write_timeout(2, 0);
     server->set_keep_alive_timeout(1);
@@ -496,13 +522,23 @@ void HttpControlBridge::scheduleDescriptorRefresh()
         target->pending.store(false);
         return;
     }
-    juce::MessageManager::callAsync([target]() {
+    bool dispatched = false;
+    try
+    {
+        dispatched = juce::MessageManager::callAsync([target]() {
+            target->pending.store(false);
+            std::lock_guard<std::mutex> execLock(target->execMutex);
+            if (!target->alive.load() || target->owner == nullptr)
+                return;
+            target->owner->handleDescriptorRefresh();
+        });
+    }
+    catch (...)
+    {
+        dispatched = false;
+    }
+    if (!dispatched)
         target->pending.store(false);
-        std::lock_guard<std::mutex> execLock(target->execMutex);
-        if (!target->alive.load() || target->owner == nullptr)
-            return;
-        target->owner->handleDescriptorRefresh();
-    });
 }
 
 void HttpControlBridge::refreshDescriptorAsync()
@@ -565,8 +601,9 @@ bool HttpControlBridge::writeDescriptorAtomic(const InstanceMetadata& meta)
         return false;
 
     ok = writeTextFilePosixNoFollow(
-        tmpFile.getFullPathName().toStdString(),
-        descriptorFile.getFullPathName().toStdString(),
+        instancesDir,
+        tmpFile.getFileName().toStdString(),
+        descriptorFile.getFileName().toStdString(),
         jsonText);
 #else
     if (!instancesDir.exists())
@@ -653,7 +690,7 @@ EngineResult HttpControlBridge::dispatchToMessageThread(
 
     auto call = std::make_shared<PendingCall>();
 
-    juce::MessageManager::callAsync([state, call, fn = std::move(task)]() mutable {
+    const bool dispatched = juce::MessageManager::callAsync([state, call, fn = std::move(task)]() mutable {
         std::unique_lock<std::mutex> execLock(state->messageExecMutex);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -684,6 +721,9 @@ EngineResult HttpControlBridge::dispatchToMessageThread(
         }
         state->cv.notify_all();
     });
+
+    if (!dispatched)
+        return {503, makeErrorJson("Failed to dispatch request to JUCE message thread.")};
 
     std::unique_lock<std::mutex> lock(state->mutex);
     const bool finished = state->cv.wait_for(

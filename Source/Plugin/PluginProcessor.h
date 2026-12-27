@@ -20,6 +20,7 @@ class EditorController;
 class Project;
 struct PolyphonicTake;
 struct PolyphonicRestore;
+struct AraProcessorRegistration;
 class PitchNetDocumentController;
 class PitchNetAudioModification;
 
@@ -207,6 +208,9 @@ public:
   void updateHeadlessAudioSnapshot(const Project *project);
   void setAraDocumentController(PitchNetDocumentController *dc);
   void detachAraDocumentController(PitchNetDocumentController *dc) noexcept;
+  const std::shared_ptr<AraProcessorRegistration> &getAraRegistration() const noexcept {
+    return araRegistration;
+  }
   void refreshIpcDescriptorAsync();
   static std::uint64_t nextAraEditEpoch() noexcept {
     static std::atomic<std::uint64_t> epoch{1};
@@ -503,6 +507,7 @@ private:
   RealtimePitchProcessor realtimeProcessor;
 #if JucePlugin_Enable_ARA
   PitchNetDocumentController *araDocumentController = nullptr;
+  std::shared_ptr<AraProcessorRegistration> araRegistration;
 #endif
   IMainView *mainComponent = nullptr;
   // Hosts commonly destroy the editor when its window closes while retaining

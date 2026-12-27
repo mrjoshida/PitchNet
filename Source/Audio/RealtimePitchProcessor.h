@@ -53,10 +53,10 @@ private:
     void publishProcessedBuffer(juce::AudioBuffer<float>&& buffer);
 
     Project* project = nullptr;
-    juce::AudioBuffer<float> snapshotWaveform;
+    std::shared_ptr<const juce::AudioBuffer<float>> snapshotWaveform;
     int snapshotSampleRate = 0;
     bool hasSnapshotWaveform = false;
-    double sampleRate = 44100.0;
+    std::atomic<double> sampleRate{44100.0};
 
     // Length of the ramp between an outgoing and an incoming cache. A
     // resynthesis commit that lands mid-playback used to drop straight to the

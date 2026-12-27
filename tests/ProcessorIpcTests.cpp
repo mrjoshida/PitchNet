@@ -505,6 +505,20 @@ int main()
             juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
         }
 
+        // C2 regression: closing editor with an empty-waveform project must clear realtimeProcessor.
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+            CHECK(editor != nullptr);
+            auto emptyProj = makeSyntheticProject();
+            emptyProj.getAudioData().waveform.setSize(0, 0);
+            emptyProj.getAudioData().originalWaveform.setSize(0, 0);
+            processor.updateProjectStateFromEditor(emptyProj);
+            if (auto* mc = processor.getMainComponent())
+                mc->restoreProjectSnapshot(emptyProj);
+            editor.reset();
+            CHECK(!processor.getRealtimeProcessor().isReady());
+        }
+
         juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
     }
 
@@ -512,40 +526,90 @@ int main()
     CHECK(!descriptorFile.existsAsFile());
     tempDir.deleteRecursively();
 
-    // Verify RealtimePitchProcessor::setAudioSnapshot(), HostSyncService::getCurrentState(),
-    // and monotonic PitchNetAudioProcessor::nextAraEditEpoch().
+    // Verify RealtimePitchProcessor::setAudioSnapshot() output/SRC/clear,
+    // concurrent HostSyncService seqlock snapshots, and monotonic edit epoch.
     {
         RealtimePitchProcessor rt;
         rt.prepareToPlay(48000.0, 256);
         juce::AudioBuffer<float> snap(1, 256);
         snap.clear();
-        snap.setSample(0, 0, 0.25f);
+        for (int i = 0; i < 256; ++i)
+            snap.setSample(0, i, 0.25f);
         rt.setAudioSnapshot(snap, 48000);
         CHECK(rt.isReady());
 
+        juce::AudioBuffer<float> inBuf(1, 64), outBuf(1, 64);
+        inBuf.clear();
+        outBuf.clear();
+        juce::AudioPlayHead::PositionInfo playPos;
+        playPos.setIsPlaying(true);
+        playPos.setTimeInSamples(0);
+        CHECK(rt.processBlock(inBuf, outBuf, &playPos));
+        CHECK(std::abs(outBuf.getSample(0, 16) - 0.25f) < 0.001f);
+
+        // 44.1k -> 48k SRC path
+        juce::AudioBuffer<float> snap44(1, 441);
+        snap44.clear();
+        for (int i = 0; i < 441; ++i)
+            snap44.setSample(0, i, 0.5f);
+        rt.setAudioSnapshot(snap44, 44100);
+        rt.waitForPendingUpdate();
+        CHECK(rt.isReady());
+
+        // Clearing via setProject(nullptr) or invalid rate fails closed
+        rt.setAudioSnapshot(snap, 0);
+        CHECK(!rt.isReady());
+        rt.setAudioSnapshot(snap, 48000);
+        CHECK(rt.isReady());
+        rt.setProject(nullptr);
+        CHECK(!rt.isReady());
+
+        // Concurrent HostSyncService seqlock stress: zero torn frames allowed
         HostSyncService sync;
-        juce::AudioPlayHead::PositionInfo pos;
-        pos.setBpm(132.0);
-        pos.setTimeSignature(juce::AudioPlayHead::TimeSignature{6, 8});
-        pos.setTimeInSeconds(3.5);
-        pos.setTimeInSamples(168000);
-        pos.setPpqPosition(7.7);
-        pos.setPpqPositionOfLastBarStart(6.0);
-        pos.setBarCount(2);
-        pos.setIsPlaying(true);
-        pos.setIsLooping(true);
-        pos.setLoopPoints(juce::AudioPlayHead::LoopPoints{4.0, 12.0});
-        sync.updateFromPositionInfo(pos, 48000.0);
-        const auto s = sync.getCurrentState();
-        CHECK(std::abs(s.sampleRate - 48000.0) < 0.01);
-        CHECK(s.transport.isPlaying && s.transport.isLooping);
-        CHECK(s.position.hasTimeInSeconds && std::abs(s.position.timeInSeconds - 3.5) < 0.001);
-        CHECK(s.position.hasTimeInSamples && s.position.timeInSamples == 168000);
-        CHECK(s.position.hasPpqPosition && std::abs(s.position.ppqPosition - 7.7) < 0.001);
-        CHECK(s.position.hasBarCount && s.position.barCount == 2);
-        CHECK(s.tempo.hasBpm && std::abs(s.tempo.bpm - 132.0) < 0.001);
-        CHECK(s.tempo.hasTimeSignature && s.tempo.timeSigNumerator == 6 && s.tempo.timeSigDenominator == 8);
-        CHECK(s.loop.hasLoopPoints && s.loop.isLoopEnabled && std::abs(s.loop.loopStartPpq - 4.0) < 0.001);
+        std::atomic<bool> writerDone{false};
+        std::atomic<int> tornCount{0};
+        std::thread writer([&]() {
+            for (int i = 1; i <= 2000; ++i)
+            {
+                juce::AudioPlayHead::PositionInfo pos;
+                pos.setBpm(100.0 + i);
+                pos.setTimeSignature(juce::AudioPlayHead::TimeSignature{6, 8});
+                pos.setTimeInSeconds(static_cast<double>(i) * 0.5);
+                pos.setTimeInSamples(static_cast<juce::int64>(i) * 100);
+                pos.setPpqPosition(static_cast<double>(i));
+                pos.setPpqPositionOfLastBarStart(static_cast<double>(i - 1));
+                pos.setBarCount(i);
+                pos.setIsPlaying((i % 2) == 0);
+                pos.setIsLooping((i % 2) == 1);
+                pos.setLoopPoints(juce::AudioPlayHead::LoopPoints{static_cast<double>(i), static_cast<double>(i + 4)});
+                sync.updateFromPositionInfo(pos, (i % 2 == 0) ? 48000.0 : 44100.0);
+            }
+            writerDone.store(true);
+        });
+        std::thread reader([&]() {
+            while (!writerDone.load())
+            {
+                const auto s = sync.getCurrentState();
+                if (!s.position.hasBarCount)
+                    continue;
+                const int i = s.position.barCount;
+                const double expectedSr = (i % 2 == 0) ? 48000.0 : 44100.0;
+                const auto expectedSamples =
+                    static_cast<juce::int64>(static_cast<double>(i) * 0.5 * expectedSr);
+                if (std::abs(s.tempo.bpm - (100.0 + i)) > 0.001 ||
+                    std::abs(s.position.timeInSeconds - static_cast<double>(i) * 0.5) > 0.001 ||
+                    s.position.timeInSamples != expectedSamples ||
+                    std::abs(s.sampleRate - expectedSr) > 0.01 ||
+                    s.transport.isPlaying != ((i % 2) == 0) ||
+                    s.loop.isLoopEnabled != ((i % 2) == 1))
+                {
+                    tornCount.fetch_add(1);
+                }
+            }
+        });
+        writer.join();
+        reader.join();
+        CHECK(tornCount.load() == 0);
 
         const auto e1 = PitchNetAudioProcessor::nextAraEditEpoch();
         const auto e2 = PitchNetAudioProcessor::nextAraEditEpoch();

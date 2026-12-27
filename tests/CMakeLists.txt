@@ -156,8 +156,6 @@ if(ARA_AVAILABLE)
 endif()
 target_link_libraries(ProcessorIpcTests PRIVATE PitchNetPlugin pitchnet_ipc pitchnet_ui pitchnet_core)
 target_compile_features(ProcessorIpcTests PRIVATE cxx_std_17)
-math(EXPR _pitchnet_version_code
-    "(${PROJECT_VERSION_MAJOR} << 16) + (${PROJECT_VERSION_MINOR} << 8) + ${PROJECT_VERSION_PATCH}")
 target_compile_definitions(ProcessorIpcTests PRIVATE
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_APPLICATION_NAME_STRING="${PITCHNET_PRODUCT_NAME}"
@@ -166,7 +164,6 @@ target_compile_definitions(ProcessorIpcTests PRIVATE
     JucePlugin_Manufacturer="Session Loops"
     JucePlugin_ManufacturerCode=0x534c5053
     JucePlugin_PluginCode=0x50544531
-    JucePlugin_VersionCode=${_pitchnet_version_code}
     JucePlugin_VersionString="${PROJECT_VERSION}"
     JucePlugin_Desc="${PITCHNET_PRODUCT_NAME}"
     JucePlugin_IsSynth=0
@@ -187,5 +184,22 @@ if(APPLE AND ONNXRUNTIME_LIBRARY)
     add_custom_command(TARGET ProcessorIpcTests POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ProcessorIpcTests>/../Frameworks"
         COMMAND ${CMAKE_COMMAND} -E create_symlink "${ONNXRUNTIME_LIBRARY}" "$<TARGET_FILE_DIR:ProcessorIpcTests>/../Frameworks/libonnxruntime.dylib")
+elseif(UNIX AND NOT APPLE AND ONNXRUNTIME_LIBRARY)
+    get_filename_component(_pitchnet_ort_dir "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+    set_target_properties(ProcessorIpcTests PROPERTIES BUILD_RPATH "${_pitchnet_ort_dir}")
+elseif(WIN32 AND ONNXRUNTIME_LIBRARY)
+    if(MSVC)
+        target_link_options(ProcessorIpcTests PRIVATE "/DELAYLOAD:onnxruntime.dll")
+        target_link_libraries(ProcessorIpcTests PRIVATE delayimp)
+    endif()
+    get_filename_component(_pitchnet_ort_dir "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+    file(GLOB _pitchnet_ort_dlls "${_pitchnet_ort_dir}/*.dll")
+    if(NOT _pitchnet_ort_dlls)
+        file(GLOB _pitchnet_ort_dlls "${_pitchnet_ort_dir}/../bin/*.dll")
+    endif()
+    foreach(_dll IN LISTS _pitchnet_ort_dlls)
+        add_custom_command(TARGET ProcessorIpcTests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "$<TARGET_FILE_DIR:ProcessorIpcTests>")
+    endforeach()
 endif()
 add_test(NAME ProcessorIpcTests COMMAND ProcessorIpcTests)

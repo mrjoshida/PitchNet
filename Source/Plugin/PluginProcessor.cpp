@@ -307,6 +307,10 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
   formantShiftParamValue = apvts.getRawParameterValue(PARAM_FORMANT_SHIFT);
   araAnalysisController = makeAnalysisController();
   undoManager = std::make_unique<PitchUndoManager>(100);
+#if JucePlugin_Enable_ARA
+  araRegistration = std::make_shared<AraProcessorRegistration>();
+  araRegistration->processor = this;
+#endif
   captureTakeLauncher.callback = [this] { handleCaptureTakeLauncher(); };
   ipcBridge = std::make_unique<pitchnet::ipc::ProcessorIpcBridge>(*this);
   ipcBridge->start();
@@ -994,8 +998,10 @@ void PitchNetAudioProcessor::bindRealtimeProcessorHeadless() {
     const juce::ScopedLock lock(headlessAudioSnapshotLock);
     snapshot = headlessAudioSnapshot;
   }
-  if (!snapshot)
+  if (!snapshot) {
+    realtimeProcessor.setProject(nullptr);
     return; // nothing analyzed yet
+  }
   realtimeProcessor.setAudioSnapshot(snapshot->waveform, snapshot->sampleRate);
 }
 
@@ -2089,8 +2095,13 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
           const auto current = araRegions.find(renderRegionKey);
           if (current == araRegions.end() ||
               current->second.revision != renderRegionRevision) {
-            if (target != nullptr) modificationRenders[renderRegionKey].pending.store(false);
-            else regionCanvasRenderPendingRerun.store(false);
+            if (target != nullptr) {
+              if (auto it = modificationRenders.find(renderRegionKey);
+                  it != modificationRenders.end())
+                it->second.pending.store(false);
+            } else {
+              regionCanvasRenderPendingRerun.store(false);
+            }
             return; // The host split/replaced this project's note and audio data.
           }
         }
@@ -2122,9 +2133,9 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
             else
               araRegions[renderRegionKey].project =
                   std::make_unique<Project>(*renderedProject);
+            araRegions[renderRegionKey].lastEditEpoch = nextAraEditEpoch();
+            refreshAtomicHasCachedProject();
             if (renderRegionKey == activeRegionKey) {
-              auto &regionState = araRegions[renderRegionKey];
-              regionState.lastEditEpoch = nextAraEditEpoch();
               const Project &snapshotSource =
                   persistentProject != nullptr ? *persistentProject
                                                : *renderedProject;
@@ -2831,17 +2842,9 @@ void PitchNetAudioProcessor::setMainComponent(IMainView *mc) {
     pushTimelineDisplayOffset();
 #endif
   } else {
-    // The editor is closing, but ARA playback/bounce must keep working
-    // headlessly. Re-point the realtime processor at the persistent backend
-    // project snapshot (which holds the edited, synthesized waveform) and the
-    // processor-owned vocoder, instead of nulling it and falling back to the
-    // raw, unedited ARA source (which would lose edits and buzz from per-block
-    // resampling).
-    if (araAnalysisProjectSnapshot) {
-      bindRealtimeProcessorHeadless();
-    } else {
-      realtimeProcessor.setProject(nullptr);
-    }
+    // Always rebind or clear realtimeProcessor when closing the editor so it
+    // can never retain a dangling pointer to mainComponent's destroyed Project.
+    bindRealtimeProcessorHeadless();
   }
   if (ipcBridge)
     ipcBridge->refreshDescriptorAsync();
@@ -2978,7 +2981,9 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
         regionState.undoManager->clear();
     }
     araRegions.clear();
-    refreshAtomicHasCachedProject();
+    updateHeadlessAudioSnapshot(nullptr);
+    if (!hasEditorOpenAtomic())
+      realtimeProcessor.setProject(nullptr);
 #if JucePlugin_Enable_ARA
     activeRegionKey.clear();
   activeRegionSelector.clear();
@@ -4600,16 +4605,20 @@ void PitchNetAudioProcessor::detachAraDocumentController(
 void PitchNetAudioProcessor::setAraDocumentController(
     PitchNetDocumentController *dc) {
   if (araDocumentController != nullptr && araDocumentController != dc) {
-    araDocumentController->unregisterProcessor(this);
-    araDocumentController->releaseEditorProcessor(this);
-    araDocumentController->releaseOwningProcessor(this);
+    araDocumentController->unregisterProcessor(araRegistration);
+    araDocumentController->releaseEditorProcessor(araRegistration);
+    araDocumentController->releaseOwningProcessor(araRegistration);
   }
 
+  {
+    std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
+    araRegistration->boundController = dc;
+  }
   araDocumentController = dc;
   refreshOriginalPlayback();
   if (dc) {
-    dc->registerProcessor(this);
-    dc->setOwningProcessor(this);
+    dc->registerProcessor(araRegistration);
+    dc->setOwningProcessor(araRegistration);
   }
 }
 
@@ -4644,6 +4653,24 @@ void PitchNetAudioProcessor::didBindToARA() noexcept {
 }
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
+  // Detach from the shared ARA document controller BEFORE tearing down ipcBridge
+  // or worker members so concurrent controller lookups/callbacks cannot race
+  // against a half-destroyed processor.
+  PitchNetDocumentController *dcToDetach = nullptr;
+  {
+    std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
+    araRegistration->alive.store(false, std::memory_order_release);
+    araRegistration->processor = nullptr;
+    dcToDetach = araRegistration->boundController;
+    araRegistration->boundController = nullptr;
+  }
+  if (dcToDetach != nullptr) {
+    dcToDetach->unregisterProcessor(araRegistration);
+    dcToDetach->releaseEditorProcessor(araRegistration);
+    dcToDetach->releaseOwningProcessor(araRegistration);
+  }
+  araDocumentController = nullptr;
+
   ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();
   captureTakeLauncher.callback = nullptr;
@@ -4666,15 +4693,6 @@ PitchNetAudioProcessor::~PitchNetAudioProcessor() {
     regionCanvasController->requestShutdown();
 
   cancelPendingUpdate();
-  // The document controller can outlive this processor while the host releases
-  // ARA objects. Drop only the binding that belongs to this processor so later
-  // callbacks cannot use stale raw pointers or processor-capturing lambdas.
-  if (araDocumentController) {
-    araDocumentController->unregisterProcessor(this);
-    araDocumentController->releaseEditorProcessor(this);
-    araDocumentController->releaseOwningProcessor(this);
-    araDocumentController = nullptr;
-  }
 }
 #else
 void PitchNetAudioProcessor::changeAraTrackAnalysisMode(const AnalysisModeState &) {}
