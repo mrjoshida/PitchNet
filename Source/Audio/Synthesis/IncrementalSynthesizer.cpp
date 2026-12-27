@@ -718,8 +718,13 @@ IncrementalSynthesizer::IncrementalSynthesizer() = default;
 IncrementalSynthesizer::~IncrementalSynthesizer() { cancel(); }
 
 void IncrementalSynthesizer::cancel() {
-  if (cancelFlag)
-    cancelFlag->store(true);
+  std::shared_ptr<std::atomic<bool>> flag;
+  {
+    std::lock_guard<std::mutex> lock(cancelFlagMutex);
+    flag = cancelFlag;
+  }
+  if (flag)
+    flag->store(true, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------
@@ -1584,16 +1589,22 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
     onProgress(TR("progress.synthesizing"));
 
   // Cancel previous job
-  if (cancelFlag)
-    cancelFlag->store(true);
-  cancelFlag = std::make_shared<std::atomic<bool>>(false);
-  uint64_t currentJobId = ++jobId;
+  std::shared_ptr<std::atomic<bool>> prevCancelFlag;
+  auto newCancelFlag = std::make_shared<std::atomic<bool>>(false);
+  {
+    std::lock_guard<std::mutex> lock(cancelFlagMutex);
+    prevCancelFlag = std::move(cancelFlag);
+    cancelFlag = newCancelFlag;
+  }
+  if (prevCancelFlag)
+    prevCancelFlag->store(true, std::memory_order_release);
+  uint64_t currentJobId = jobId.fetch_add(1, std::memory_order_acq_rel) + 1;
   isBusy = true;
 
   int capturedStartFrame = startFrame;
   int capturedEndFrame = endFrame;
   const size_t capturedNoteCount = project->getNotes().size();
-  auto capturedCancelFlag = cancelFlag;
+  auto capturedCancelFlag = std::move(newCancelFlag);
   auto capturedProject = project;
   // Paired with the synthesizeRegion lines above: without an outcome line a
   // log cannot tell a render that committed from one that was superseded.
@@ -1734,6 +1745,12 @@ void IncrementalSynthesizer::synthesizeRegion(ProgressCallback onProgress,
             if (currentJobId != jobId.load())
               return;
             if (capturedCancelFlag->load()) {
+              isBusy = false;
+              if (onComplete)
+                onComplete(false);
+              return;
+            }
+            if (capturedProject == nullptr || capturedProject != project) {
               isBusy = false;
               if (onComplete)
                 onComplete(false);

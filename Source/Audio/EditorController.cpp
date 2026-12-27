@@ -197,6 +197,8 @@ EditorController::EditorController(bool enableAudioDevice)
 void EditorController::requestShutdown()
 {
   shuttingDown.store(true);
+  if (lifetimeGate)
+    lifetimeGate->alive.store(false, std::memory_order_release);
   cancelLoadingFlag.store(true);
   hostAnalysisJobId.fetch_add(1);
   if (incrementalSynth)
@@ -226,10 +228,20 @@ EditorController::~EditorController()
     auditionThread.join();
   if (prerenderThread.joinable())
     prerenderThread.join();
+  if (lifetimeGate)
+  {
+    lifetimeGate->alive.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(lifetimeGate->execMutex);
+  }
 }
 
 void EditorController::setProject(std::unique_ptr<Project> newProject)
 {
+  if (incrementalSynth)
+  {
+    incrementalSynth->cancel();
+    incrementalSynth->setProject(nullptr);
+  }
   project = std::move(newProject);
 }
 
@@ -586,7 +598,7 @@ void EditorController::loadAudioFileAsync(
     const LoadCompleteCallback &onComplete,
     const CancelCallback &onCancelled)
 {
-  if (isLoadingAudio.load())
+  if (isLoading())
     return;
 
   cancelLoadingFlag = false;
@@ -724,7 +736,10 @@ void EditorController::setHostAudioAsync(
     const LoadCompleteCallback &onComplete,
     HostAnalysisOptions options)
 {
-  isLoadingAudio = true;
+  // Advance jobId before flagging loading/cancel so any exiting superseded
+  // worker cannot clear activeHostLoadingJobId via CAS.
+  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
+  activeHostLoadingJobId.store(jobId, std::memory_order_release);
   cancelLoadingFlag.store(true);
   if (loaderThread.joinable())
   {
@@ -738,14 +753,27 @@ void EditorController::setHostAudioAsync(
   }
   cancelLoadingFlag.store(false);
 
-  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
-
   loaderThread = std::thread([this, buffer, sampleRate, onProgress, onComplete, jobId,
                               options = std::move(options)]() mutable
                              {
+    auto clearHostLoading = [this, jobId]() {
+      std::uint64_t expectedJob = jobId;
+      activeHostLoadingJobId.compare_exchange_strong(
+          expectedJob, 0, std::memory_order_acq_rel, std::memory_order_acquire);
+    };
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      isLoadingAudio = false;
+      clearHostLoading();
+      if (options.onCancelled && !shuttingDown.load())
+        juce::MessageManager::callAsync(
+            [gate = lifetimeGate, cb = std::move(options.onCancelled)]() {
+              if (!gate || !gate->alive.load(std::memory_order_acquire))
+                return;
+              std::lock_guard<std::mutex> lock(gate->execMutex);
+              if (!gate->alive.load(std::memory_order_acquire))
+                return;
+              cb();
+            });
       return;
     }
 
@@ -768,7 +796,17 @@ void EditorController::setHostAudioAsync(
 
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      isLoadingAudio = false;
+      clearHostLoading();
+      if (options.onCancelled && !shuttingDown.load())
+        juce::MessageManager::callAsync(
+            [gate = lifetimeGate, cb = std::move(options.onCancelled)]() {
+              if (!gate || !gate->alive.load(std::memory_order_acquire))
+                return;
+              std::lock_guard<std::mutex> lock(gate->execMutex);
+              if (!gate->alive.load(std::memory_order_acquire))
+                return;
+              cb();
+            });
       return;
     }
 
@@ -829,7 +867,17 @@ void EditorController::setHostAudioAsync(
 
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      isLoadingAudio = false;
+      clearHostLoading();
+      if (options.onCancelled && !shuttingDown.load())
+        juce::MessageManager::callAsync(
+            [gate = lifetimeGate, cb = std::move(options.onCancelled)]() {
+              if (!gate || !gate->alive.load(std::memory_order_acquire))
+                return;
+              std::lock_guard<std::mutex> lock(gate->execMutex);
+              if (!gate->alive.load(std::memory_order_acquire))
+                return;
+              cb();
+            });
       return;
     }
 
@@ -840,12 +888,25 @@ void EditorController::setHostAudioAsync(
     originalWaveform.makeCopyOf(projectCopy->getAudioData().waveform);
 
     juce::MessageManager::callAsync(
-        [this, project = std::move(projectCopy),
-         original = std::move(originalWaveform), onComplete, jobId]() mutable {
-          if (hostAnalysisJobId.load() != jobId)
+        [this, gate = lifetimeGate, project = std::move(projectCopy),
+         original = std::move(originalWaveform), onComplete,
+         onCancelled = std::move(options.onCancelled), jobId]() mutable {
+          if (!gate || !gate->alive.load(std::memory_order_acquire))
             return;
+          std::lock_guard<std::mutex> lock(gate->execMutex);
+          if (!gate->alive.load(std::memory_order_acquire))
+            return;
+          std::uint64_t expectedJob = jobId;
+          activeHostLoadingJobId.compare_exchange_strong(
+              expectedJob, 0, std::memory_order_acq_rel,
+              std::memory_order_acquire);
+          if (hostAnalysisJobId.load() != jobId || cancelLoadingFlag.load())
+          {
+            if (onCancelled)
+              onCancelled();
+            return;
+          }
           setProject(std::move(project));
-          isLoadingAudio = false;
           if (onComplete)
             onComplete(original);
         }); });
@@ -855,7 +916,8 @@ void EditorController::classifyHostAudioAsync(
     std::vector<std::pair<juce::AudioBuffer<float>, double>> clips,
     std::function<void(std::vector<AnalysisModeState>)> onComplete)
 {
-  isLoadingAudio = true;
+  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
+  activeHostLoadingJobId.store(jobId, std::memory_order_release);
   cancelLoadingFlag.store(true);
   if (loaderThread.joinable())
   {
@@ -869,7 +931,6 @@ void EditorController::classifyHostAudioAsync(
   }
   cancelLoadingFlag.store(false);
 
-  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
   loaderThread = std::thread([this, clips = std::move(clips), onComplete, jobId]() mutable
                              {
     const auto superseded = [this, jobId] {
@@ -911,10 +972,18 @@ void EditorController::classifyHostAudioAsync(
 
     const bool done = !superseded() && states.size() == clips.size();
     juce::MessageManager::callAsync(
-        [this, states = std::move(states), onComplete, jobId, done]() mutable {
+        [this, gate = lifetimeGate, states = std::move(states), onComplete, jobId, done]() mutable {
+          if (!gate || !gate->alive.load(std::memory_order_acquire))
+            return;
+          std::lock_guard<std::mutex> lock(gate->execMutex);
+          if (!gate->alive.load(std::memory_order_acquire))
+            return;
+          std::uint64_t expectedJob = jobId;
+          activeHostLoadingJobId.compare_exchange_strong(
+              expectedJob, 0, std::memory_order_acq_rel,
+              std::memory_order_acquire);
           if (hostAnalysisJobId.load() != jobId)
             return;
-          isLoadingAudio = false;
           if (done && onComplete)
             onComplete(std::move(states));
         }); });
@@ -1014,8 +1083,8 @@ void EditorController::resynthesizeIncrementalAsync(
         if (onProgress)
           onProgress(message);
       },
-      [this, projectPtr = &project, pending = &pendingRerun, onComplete,
-       audioEnginePtr, isPluginMode](bool success)
+      [this, gate = lifetimeGate, projectPtr = &project, pending = &pendingRerun,
+       onComplete, audioEnginePtr, isPluginMode](bool success)
       {
         if (!success)
         {
@@ -1028,8 +1097,14 @@ void EditorController::resynthesizeIncrementalAsync(
             LOG("Vocoder render failed on every device; switching synthesis "
                 "engine to PSOLA");
             juce::MessageManager::callAsync(
-                [this, projectPtr, pending, onComplete, isPluginMode]()
+                [this, gate, projectPtr, pending, onComplete, isPluginMode]()
                 {
+                  if (!gate || !gate->alive.load(std::memory_order_acquire))
+                    return;
+                  std::lock_guard<std::mutex> lock(gate->execMutex);
+                  if (!gate->alive.load(std::memory_order_acquire) ||
+                      shuttingDown.load() || projectPtr != getProject())
+                    return;
                   setSynthesisEngineType(SynthesisEngineType::Psola);
                   if (onSynthesisEngineFallback)
                     onSynthesisEngineFallback(SynthesisEngineType::Psola);
@@ -1041,10 +1116,19 @@ void EditorController::resynthesizeIncrementalAsync(
 
           if (pending->exchange(false))
           {
-            juce::MessageManager::callAsync([this, projectPtr, pending, onComplete,
-                                             audioEnginePtr, isPluginMode]()
-                                            { resynthesizeIncrementalAsync(*projectPtr, nullptr, onComplete,
-                                                                           *pending, isPluginMode); });
+            juce::MessageManager::callAsync(
+                [this, gate, projectPtr, pending, onComplete, audioEnginePtr,
+                 isPluginMode]()
+                {
+                  if (!gate || !gate->alive.load(std::memory_order_acquire))
+                    return;
+                  std::lock_guard<std::mutex> lock(gate->execMutex);
+                  if (!gate->alive.load(std::memory_order_acquire) ||
+                      shuttingDown.load() || projectPtr != getProject())
+                    return;
+                  resynthesizeIncrementalAsync(*projectPtr, nullptr, onComplete,
+                                               *pending, isPluginMode);
+                });
           }
           else if (onComplete)
           {
@@ -1071,10 +1155,19 @@ void EditorController::resynthesizeIncrementalAsync(
 
         if (pending->exchange(false))
         {
-          juce::MessageManager::callAsync([this, projectPtr, pending, onComplete,
-                                           audioEnginePtr, isPluginMode]()
-                                          { resynthesizeIncrementalAsync(*projectPtr, nullptr, onComplete,
-                                                                         *pending, isPluginMode); });
+          juce::MessageManager::callAsync(
+              [this, gate, projectPtr, pending, onComplete, audioEnginePtr,
+               isPluginMode]()
+              {
+                if (!gate || !gate->alive.load(std::memory_order_acquire))
+                  return;
+                std::lock_guard<std::mutex> lock(gate->execMutex);
+                if (!gate->alive.load(std::memory_order_acquire) ||
+                    shuttingDown.load() || projectPtr != getProject())
+                  return;
+                resynthesizeIncrementalAsync(*projectPtr, nullptr, onComplete,
+                                             *pending, isPluginMode);
+              });
         }
       });
 }
@@ -1908,7 +2001,7 @@ void EditorController::reanalyzeAsync(
     const AnalysisModeState &state, const ProgressCallback &onProgress,
     std::function<void(std::unique_ptr<Project>)> onComplete)
 {
-  if (isLoadingAudio.load() || !project)
+  if (isLoading() || !project)
   {
     if (onComplete)
       onComplete(nullptr);
@@ -2133,7 +2226,7 @@ void EditorController::restorePolyphonicAsync(
     std::function<void(std::shared_ptr<const PolyphonicTake>)> onComplete)
 {
   const auto pending = project ? project->getPendingPolyphonicRestore() : nullptr;
-  if (isLoadingAudio.load() || !pending)
+  if (isLoading() || !pending)
   {
     if (onComplete)
       onComplete(nullptr);

@@ -1,8 +1,11 @@
 #pragma once
 
+#include "IpcTypes.h"
 #include "../JuceHeader.h"
 #include "../Models/Project.h"
 #include "../Undo/PitchUndoManager.h"
+
+#include <vector>
 
 namespace pitchnet::ipc
 {
@@ -30,6 +33,7 @@ public:
     virtual double getBpm() const = 0;
     virtual double getPlayheadSec() const = 0;
     virtual int getRegionCount() const = 0;
+    virtual std::vector<CaptureRegionInfo> getCaptureRegions() const { return {}; }
     virtual double getTimelineOffsetSeconds() const { return 0.0; }
     virtual bool isInteractiveDragActive() const { return false; }
     virtual bool isActiveProjectHydratedForEditing() const { return true; }

@@ -2,6 +2,7 @@
 
 #include "../JuceHeader.h"
 #include "../Utils/AppLogger.h"
+#include "../Audio/Capture/MultiRegionCaptureManager.h"
 #include "NonAraCaptureController.h"
 
 // Non-ARA capture lifecycle diagnostics (issue #19: Ableton freeze/undo
@@ -18,6 +19,16 @@
 #if PITCHNET_CAPTURE_DIAGNOSTICS && PITCHNET_LOGGING_ENABLED
 
 #define CAPTURE_DIAG(msg) AppLogger::log(juce::String("[Capture] ") + (msg))
+
+inline const char *captureDiagStateName(pitchnet::capture::CaptureState s) {
+  switch (s) {
+  case pitchnet::capture::CaptureState::Idle: return "Idle";
+  case pitchnet::capture::CaptureState::WaitingForAudio: return "WaitingForAudio";
+  case pitchnet::capture::CaptureState::Capturing: return "Capturing";
+  case pitchnet::capture::CaptureState::Complete: return "Complete";
+  }
+  return "?";
+}
 
 inline const char *captureDiagStateName(NonAraCaptureController::State s) {
   switch (s) {

@@ -140,6 +140,11 @@ target_link_libraries(GhostNoteOverlayTests PRIVATE pitchnet_ui pitchnet_core)
 target_compile_features(GhostNoteOverlayTests PRIVATE cxx_std_17)
 add_test(NAME GhostNoteOverlayTests COMMAND GhostNoteOverlayTests)
 
+add_executable(MultiRegionCaptureTests MultiRegionCaptureTests.cpp)
+target_link_libraries(MultiRegionCaptureTests PRIVATE pitchnet_core)
+target_compile_features(MultiRegionCaptureTests PRIVATE cxx_std_17)
+add_test(NAME MultiRegionCaptureTests COMMAND MultiRegionCaptureTests)
+
 add_executable(HttpControlBridgeTests HttpControlBridgeTests.cpp
     ../Source/UI/PianoRoll/NoteSplitter.cpp)
 target_link_libraries(HttpControlBridgeTests PRIVATE pitchnet_ipc pitchnet_core)

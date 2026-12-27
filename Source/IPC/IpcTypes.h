@@ -8,6 +8,17 @@
 namespace pitchnet::ipc
 {
 
+struct CaptureRegionInfo
+{
+    juce::int64 startSample = 0;
+    juce::int64 endSample = 0;
+    double startSec = 0.0;
+    double endSec = 0.0;
+    double sampleRate = 44100.0;
+    bool dirty = false;
+    bool hasProcessed = false;
+};
+
 struct InstanceMetadata
 {
     juce::String uuid;

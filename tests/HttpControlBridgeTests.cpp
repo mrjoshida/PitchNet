@@ -89,7 +89,16 @@ public:
     double getSampleRate() const override { return sampleRate; }
     double getBpm() const override { return bpm; }
     double getPlayheadSec() const override { return playheadSec; }
-    int getRegionCount() const override { return project ? 1 : 0; }
+    int getRegionCount() const override
+    {
+        if (!captureRegions.empty())
+            return static_cast<int>(captureRegions.size());
+        return project ? 1 : 0;
+    }
+    std::vector<pitchnet::ipc::CaptureRegionInfo> getCaptureRegions() const override
+    {
+        return captureRegions;
+    }
     double getTimelineOffsetSeconds() const override { return timelineOffsetSec; }
     bool isInteractiveDragActive() const override { return dragActive; }
     bool isActiveProjectHydratedForEditing() const override { return hydrated; }
@@ -116,6 +125,21 @@ public:
         lastCaptureStart = startSample;
         lastCaptureEnd = endSample;
         ++captureTriggerCount;
+        const bool intersects = std::any_of(
+            captureRegions.begin(), captureRegions.end(),
+            [&](const pitchnet::ipc::CaptureRegionInfo& r) {
+                return r.startSample < endSample && r.endSample > startSample;
+            });
+        if (intersects)
+            return {true, "reanalysis_triggered", {}};
+        captureRegions.push_back(pitchnet::ipc::CaptureRegionInfo{
+            startSample,
+            endSample,
+            sampleRate > 0.0 ? static_cast<double>(startSample) / sampleRate : 0.0,
+            sampleRate > 0.0 ? static_cast<double>(endSample) / sampleRate : 0.0,
+            sampleRate,
+            true,
+            false});
         return {true, "reanalysis_triggered", {}};
     }
 
@@ -133,6 +157,7 @@ public:
     juce::StringArray araRoles;
     bool editorOpen = false;
     std::unique_ptr<Project> project;
+    std::vector<pitchnet::ipc::CaptureRegionInfo> captureRegions;
     PitchUndoManager undoManager{100};
     int editNotifications = 0;
     bool lastNoteListChanged = false;
@@ -635,12 +660,22 @@ void runAutomatedSuite()
                 });
             }
 
-            // 14. POST /capture/regions valid & invalid
+            // 14. POST /capture/regions valid & invalid + GET /state capture_regions
             {
                 auto res = cli.Post("/capture/regions", "{\"start_sample\":0,\"end_sample\":480000}", "application/json");
                 CHECK(res != nullptr && res->status == 200);
+                const auto capJson = parseJsonOrFail(res->body);
+                CHECK(static_cast<int>(capJson.getProperty("region_count", 0)) == 1);
                 CHECK(host.captureTriggerCount == 1);
                 CHECK(host.lastCaptureStart == 0 && host.lastCaptureEnd == 480000);
+
+                auto stRes = cli.Get("/state");
+                CHECK(stRes != nullptr && stRes->status == 200);
+                const auto stJson = parseJsonOrFail(stRes->body);
+                const auto crVar = stJson.getProperty("capture_regions", juce::var());
+                const auto* crArr = crVar.getArray();
+                CHECK(crArr != nullptr && crArr->size() == 1);
+                CHECK(static_cast<juce::int64>(crArr->getReference(0).getProperty("end_sample", 0)) == 480000);
 
                 auto badRes = cli.Post("/capture/regions", "{\"start_sample\":100,\"end_sample\":50}", "application/json");
                 CHECK(badRes != nullptr && badRes->status == 400);

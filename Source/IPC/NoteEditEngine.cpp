@@ -691,6 +691,21 @@ juce::var NoteEditEngine::buildStateJson(const IpcBridgeHost& host, const Projec
         refTracksArray.add(juce::var(refObj.release()));
     }
     obj->setProperty("reference_tracks", juce::var(refTracksArray));
+
+    juce::Array<juce::var> captureRegionsArray;
+    for (const auto& region : host.getCaptureRegions())
+    {
+        auto regObj = std::make_unique<juce::DynamicObject>();
+        regObj->setProperty("start_sample", region.startSample);
+        regObj->setProperty("end_sample", region.endSample);
+        regObj->setProperty("start_sec", normalizeZero(region.startSec));
+        regObj->setProperty("end_sec", normalizeZero(region.endSec));
+        regObj->setProperty("sample_rate", region.sampleRate);
+        regObj->setProperty("dirty", region.dirty);
+        regObj->setProperty("has_processed", region.hasProcessed);
+        captureRegionsArray.add(juce::var(regObj.release()));
+    }
+    obj->setProperty("capture_regions", juce::var(captureRegionsArray));
     return juce::var(obj.release());
 }
 

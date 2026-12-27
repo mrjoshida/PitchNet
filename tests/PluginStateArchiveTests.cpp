@@ -5,6 +5,7 @@
 // emitted once instead of through an intermediate MemoryBlock. Both are easy
 // to break silently: a project still loads, it just comes back without the
 // mel the synthesizer needs, or with a length prefix that no longer matches.
+#include "../Source/Audio/Capture/MultiRegionCaptureManager.h"
 #include "../Source/Models/ProjectSerializer.h"
 #include "../Source/Utils/Constants.h"
 #include "../Source/Utils/MelSpectrogram.h"
@@ -277,6 +278,58 @@ int main() {
   roundTripRebuildsMel(0.25);
   streamWriterMatchesMemoryBlockWriter();
   hostBackedArchiveStaysSourceless();
+
+  // Optional PNMR sparse multi-region capture trailer after the binary archive.
+  {
+    const Project source = makeProject(0.0);
+    pitchnet::capture::MultiRegionCaptureManager srcCapture;
+    srcCapture.prepare(SAMPLE_RATE, 1, 128, 60, 2.0);
+    juce::AudioBuffer<float> r1(1, 512), r2(1, 256);
+    r1.clear();
+    r2.clear();
+    for (int i = 0; i < 512; ++i) r1.setSample(0, i, 0.2f);
+    for (int i = 0; i < 256; ++i) r2.setSample(0, i, -0.4f);
+    CHECK(srcCapture.ingestRegionAudio(1000, r1, SAMPLE_RATE, false));
+    CHECK(srcCapture.ingestRegionAudio(48000, r2, SAMPLE_RATE, true));
+
+    juce::MemoryBlock envelope;
+    juce::int64 archiveStart = 0;
+    juce::int64 archiveLen = 0;
+    {
+      juce::MemoryOutputStream out(envelope, false);
+      out.writeInt(0x504E5053);
+      out.writeInt(1);
+      const auto lenPos = out.getPosition();
+      out.writeInt64(0);
+      archiveStart = out.getPosition();
+      CHECK(ProjectSerializer::toBinaryArchive(source, out));
+      const auto archiveEnd = out.getPosition();
+      out.setPosition(lenPos);
+      archiveLen = archiveEnd - archiveStart;
+      out.writeInt64(archiveLen);
+      out.setPosition(archiveEnd);
+      CHECK(srcCapture.serializeRegions(out));
+    }
+
+    juce::MemoryInputStream in(envelope, false);
+    CHECK((std::uint32_t)in.readInt() == 0x504E5053u);
+    CHECK(in.readInt() == 1);
+    const auto readLen = in.readInt64();
+    CHECK(readLen == archiveLen);
+    juce::MemoryBlock projBytes(static_cast<size_t>(readLen));
+    CHECK(in.read(projBytes.getData(), static_cast<int>(readLen)) == readLen);
+    Project restored;
+    CHECK(ProjectSerializer::fromBinaryArchive(restored, projBytes.getData(), projBytes.getSize()));
+
+    pitchnet::capture::MultiRegionCaptureManager dstCapture;
+    dstCapture.prepare(SAMPLE_RATE, 1, 128, 60, 2.0);
+    CHECK(dstCapture.deserializeRegions(in));
+    const auto snaps = dstCapture.getRegionSnapshots();
+    CHECK(snaps.size() == 2);
+    CHECK(snaps[0].startSample == 1000 && snaps[0].endSample == 1512 && !snaps[0].dirty);
+    CHECK(snaps[1].startSample == 48000 && snaps[1].endSample == 48256 && snaps[1].dirty);
+  }
+
   std::cout << "PluginStateArchiveTests passed\n";
   return 0;
 }

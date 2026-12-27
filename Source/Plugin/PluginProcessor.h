@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Audio/Capture/MultiRegionCaptureManager.h"
 #include "../Audio/Engine/PluginTransportController.h"
 #include "../Audio/RealtimePitchProcessor.h"
 #include "../JuceHeader.h"
@@ -10,6 +11,7 @@
 #include "HostCompatibility.h"
 #include "NonAraCaptureController.h"
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -139,11 +141,16 @@ public:
   void updateProjectStateFromEditor(const Project &project);
   // `mode`: analyse in this mode (the user's) and replace the whole captured
   // timeline instead of merging into it (reanalyzeCapturedTimeline).
-  void requestCapturedAudioAnalysis(const juce::AudioBuffer<float> &buffer,
-                                    double sampleRate,
-                                    double timelineOffsetSeconds,
-                                    std::uint64_t pendingTakeId = 0,
-                                    std::optional<AnalysisModeState> mode = std::nullopt);
+  void requestCapturedAudioAnalysis(
+      const juce::AudioBuffer<float> &buffer,
+      double sampleRate,
+      double timelineOffsetSeconds,
+      std::uint64_t pendingTakeId = 0,
+      std::optional<AnalysisModeState> mode = std::nullopt,
+      std::optional<pitchnet::capture::DirtyRegionWorkItem> dirtyRegionItem =
+          std::nullopt,
+      bool replaceWholeProject = false,
+      std::uint64_t reanalyzeBatchId = 0);
   // Non-ARA capture: the user's choice of mode analyses the takes already
   // recorded again (their edits are discarded); whether any has edits.
   void reanalyzeCapturedTimeline(const AnalysisModeState &next);
@@ -364,17 +371,27 @@ public:
 
   // Non-ARA mode: capture control
   void startCapture();
+  bool startCaptureRange(std::int64_t startSample, std::int64_t endSample);
   void stopCapture();
+  void setCaptureDrainTimerRunning(bool shouldRun);
+  bool hasQueuedDirtyRegions() const;
+  void enqueueDirtyCaptureRegions(
+      double minSecondsToKeep,
+      std::optional<AnalysisModeState> modeOverride = std::nullopt,
+      bool replaceFirstRegion = false);
+  void pumpDirtyCaptureRegionQueue();
+  void syncMultiRegionProcessedAudio(const Project &project);
   bool isCapturing() const {
-    return captureController && captureController->getState() ==
-                                    NonAraCaptureController::State::Capturing;
+    return multiRegionCapture &&
+           multiRegionCapture->getState() ==
+               pitchnet::capture::CaptureState::Capturing;
   }
   bool isCaptureArmed() const {
-    if (!captureController)
+    if (!multiRegionCapture)
       return false;
-    const auto state = captureController->getState();
-    return state == NonAraCaptureController::State::WaitingForAudio ||
-           state == NonAraCaptureController::State::Capturing;
+    const auto state = multiRegionCapture->getState();
+    return state == pitchnet::capture::CaptureState::WaitingForAudio ||
+           state == pitchnet::capture::CaptureState::Capturing;
   }
 
   // ========== Parameter Access ==========
@@ -401,15 +418,15 @@ private:
                          const juce::AudioPlayHead::PositionInfo &posInfo,
                          bool isRealtime);
   void disarmCaptureUi();
+  void stopCaptureLocked();
   void dispatchLiveCaptureUpdate();
   /** Not the audio thread: finish an in-progress take because the host
    *  deactivated the plug-in instead of sending a transport-stopped block. */
-  void finalizeCaptureForHostStop();
-  /** Audio thread: hand a take claimed by finalizeCapture() to the message
-   *  thread for analysis. Works with the editor closed - the analysis path is
-   *  headless-safe, and dropping a claimed take here loses it for good. */
-  void dispatchFinalizedCapture(
-      const NonAraCaptureController::FinalizeResult &result);
+  bool finalizeCaptureForHostStop(bool deferAnalysis = false,
+                                  bool *outTargeted = nullptr);
+  /** Non-audio thread: notify the message thread that a capture finalized. */
+  void dispatchFinalizedCapture(bool targetedRange);
+  bool shouldKeepCaptureDrainTimerRunning() const;
 
   // ---- Captured-but-not-yet-analyzed take (issue #19) ----------------------
   // Ableton destroys and re-creates the plug-in instance as part of a freeze,
@@ -448,14 +465,26 @@ private:
     }
   };
   CaptureTakeLauncher captureTakeLauncher;
+  CaptureTakeLauncher hostUiSyncUpdater;
+  CaptureTakeLauncher paramSyncUpdater;
+
+  struct CaptureDrainTimer : juce::Timer {
+    std::function<void()> callback;
+    void timerCallback() override {
+      if (callback)
+        callback();
+    }
+  };
+  CaptureDrainTimer captureDrainTimer;
 
   /** Any thread but the audio thread. Keep the take and schedule analysis. */
   void storePendingCaptureTake(juce::AudioBuffer<float> audio,
                                double sampleRate,
                                double timelineOffsetSeconds);
   /** Any thread but the audio thread. Copy out a take the audio thread
-   *  claimed, before prepareToPlay() can discard the capture buffer. */
-  void adoptFinalizedCaptureTake();
+   *  claimed, before prepareToPlay() can discard the capture buffer.
+   *  Returns true if a Complete -> Idle finalized take was drained. */
+  bool adoptFinalizedCaptureTake(bool *outTargeted = nullptr);
   /** Message thread. */
   void handleCaptureTakeLauncher();
 
@@ -543,9 +572,9 @@ private:
   juce::String activeUndoTrackKey;
   MainViewViewportState viewportState;
   std::uintptr_t araAnalysisSourceKey = 0;
-  bool araAnalysisLoading = false;
-  bool araAnalysisReady = false;
-  double araAnalysisTimelineOffsetSeconds = 0.0;
+  std::atomic<bool> araAnalysisLoading{false};
+  std::atomic<bool> araAnalysisReady{false};
+  std::atomic<double> araAnalysisTimelineOffsetSeconds{0.0};
   std::unique_ptr<Project> araAnalysisProjectSnapshot;
   // Built on demand from araAnalysisProjectSnapshot. Serialising a
   // multi-minute take to JSON text costs tens of MB of string work, and
@@ -555,6 +584,7 @@ private:
   mutable bool araAnalysisProjectJsonValid = false;
   // Last blob handed to the host, keyed by content. Costs one extra resident
   // copy of the plug-in state in exchange for making repeat host saves free.
+  mutable juce::CriticalSection stateCacheLock;
   juce::MemoryBlock cachedPluginStateBlock;
   std::uint64_t cachedPluginStateKey = 0;
   std::atomic<bool> araRenderPendingRerun{false};
@@ -685,16 +715,48 @@ private:
       std::make_shared<std::atomic<bool>>(false);
   std::set<juce::String> polyphonicRenderAfterRestore;
 
-  // Non-ARA capture (Stage 2A): decoupled controller
-  std::shared_ptr<NonAraCaptureController> captureController =
-      std::make_shared<NonAraCaptureController>();
+  // Non-ARA multi-region sparse capture manager (Spec 3, upstream-clean).
+  std::shared_ptr<pitchnet::capture::MultiRegionCaptureManager>
+      multiRegionCapture =
+          std::make_shared<pitchnet::capture::MultiRegionCaptureManager>();
+  juce::AudioBuffer<float> capturePlaybackScratch;
+  juce::AudioBuffer<float> dryMixScratch;
+  struct QueuedDirtyRegion {
+    pitchnet::capture::DirtyRegionWorkItem item;
+    std::optional<AnalysisModeState> modeOverride;
+    bool replaceWholeProject = false;
+    std::uint64_t reanalyzeBatchId = 0;
+  };
+  struct ActiveDirtyItem {
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t batchId = 0;
+    std::optional<AnalysisModeState> modeOverride;
+    bool replaceWholeProject = false;
+  };
+  mutable juce::CriticalSection processorStateLock;
+  std::atomic<std::uint64_t> stateRestoreGeneration{0};
+  std::atomic<std::uint64_t> pendingEmptyProjectClearGen{0};
+  juce::CriticalSection captureControlLock;
+  std::atomic<unsigned int> pendingFinalizeMask{0};
+  mutable juce::CriticalSection captureQueueLock;
+  std::deque<QueuedDirtyRegion> dirtyRegionQueue;
+  std::optional<ActiveDirtyItem> activeDirtyItem;
+  std::uint64_t lastCommittedReplaceBatchId = 0;
+  std::uint64_t nextReanalyzeBatchId = 1;
+  bool dirtyRegionAnalysisActive = false;
+  std::atomic<std::uint64_t> captureAnalysisJobId{0};
+  std::uint64_t lastReportedDroppedBlocks = 0;
   // Audio-thread-only change detectors for CAPTURE_DIAG (issue #19).
   int captureDiagLastSignature = -1;
   int captureDiagLastSecondsBucket = -1;
   bool captureDiagLastHadPosition = true;
   bool captureDiagLastBypassed = false;
-  NonAraCaptureController::State lastCaptureUiState =
-      NonAraCaptureController::State::Idle;
+  std::atomic<pitchnet::capture::CaptureState> lastCaptureUiState{
+      pitchnet::capture::CaptureState::Idle};
+  std::atomic<bool> pendingRecordingUiStatus{false};
+  std::atomic<bool> pendingDisarmUi{false};
   struct LiveCaptureUiState {
     std::atomic<bool> pending{false};
     std::atomic<int> latestSamples{0};
@@ -704,7 +766,6 @@ private:
   };
   std::shared_ptr<LiveCaptureUiState> liveCaptureUiState =
       std::make_shared<LiveCaptureUiState>();
-  double captureTimelineOffsetSeconds = 0.0;
   static constexpr int MAX_CAPTURE_SECONDS = 300; // 5 minutes max
 
   // Non-ARA edit preview. Written from the message thread, consumed on the
@@ -747,9 +808,16 @@ private:
     PitchNetAudioProcessor *owner = nullptr;
   };
   std::shared_ptr<GhostPublishTarget> ghostPublishTarget;
+  struct ProcessorLifetimeGate {
+    std::mutex execMutex;
+    std::atomic<bool> alive{true};
+    PitchNetAudioProcessor *owner = nullptr;
+  };
+  std::shared_ptr<ProcessorLifetimeGate> lifetimeGate;
   std::atomic<bool> atomicHasEditor{false};
   std::atomic<bool> atomicHasCachedProject{false};
   std::atomic<bool> atomicHasHydratedProject{false};
+  std::atomic<bool> atomicHasAnalyzedProject{false};
   struct HeadlessAudioSnapshot {
     juce::AudioBuffer<float> waveform;
     int sampleRate = 0;
