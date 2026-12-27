@@ -796,6 +796,31 @@ MainComponent::MainComponent(bool enableAudioDevice)
     if (onTrackViewModeChanged)
       onTrackViewModeChanged(track);
   };
+  toolbar.onReferenceTrackToggled = [this](const juce::String& id, bool selected)
+  {
+    if (selected)
+      selectedReferenceTrackIds.insert(id);
+    else
+      selectedReferenceTrackIds.erase(id);
+    if (onReferenceTrackSettingsChanged)
+      onReferenceTrackSettingsChanged(selectedReferenceTrackIds, showGhostIntervalBadges);
+    refreshGhostNoteOverlay();
+  };
+  toolbar.onGhostIntervalBadgesChanged = [this](bool show)
+  {
+    showGhostIntervalBadges = show;
+    pianoRoll.setShowGhostIntervalBadges(show);
+    if (onReferenceTrackSettingsChanged)
+      onReferenceTrackSettingsChanged(selectedReferenceTrackIds, showGhostIntervalBadges);
+    pianoRoll.repaint();
+  };
+  toolbar.onReferenceTracksCleared = [this]()
+  {
+    selectedReferenceTrackIds.clear();
+    if (onReferenceTrackSettingsChanged)
+      onReferenceTrackSettingsChanged(selectedReferenceTrackIds, showGhostIntervalBadges);
+    refreshGhostNoteOverlay();
+  };
   pianoRoll.setShowDeltaPitch(settingsManager->getShowDeltaPitch());
   pianoRoll.setShowBasePitch(settingsManager->getShowBasePitch());
   pianoRoll.setShowSegmentsDebug(
@@ -1191,10 +1216,14 @@ MainComponent::MainComponent(bool enableAudioDevice)
                                project->getAudioData().sampleRate, true);
       onPitchEdited();
       notifyProjectDataChanged();
+      notifyGhostSummaryNeedsPublish();
     }
   };
   pianoRoll.onHistoryActionApplied = [this](bool requiresResynthesis)
-  { afterHistoryChange(requiresResynthesis); };
+  {
+    afterHistoryChange(requiresResynthesis);
+    notifyGhostSummaryNeedsPublish();
+  };
   pianoRoll.onPitchEditFinished = [this]()
   {
     resynthesizeIncremental();
@@ -1202,6 +1231,7 @@ MainComponent::MainComponent(bool enableAudioDevice)
     notifyProjectDataChanged();
     if (isPluginMode() && onPitchEditFinished)
       onPitchEditFinished();
+    notifyGhostSummaryNeedsPublish();
   };
   pianoRoll.onPitchPreviewRenderRequested = [this]()
   {
@@ -1212,6 +1242,7 @@ MainComponent::MainComponent(bool enableAudioDevice)
     notifyProjectDataChanged();
     if (isPluginMode() && onPitchEditFinished)
       onPitchEditFinished();
+    notifyGhostSummaryNeedsPublish();
   };
   pianoRoll.onNoteDragAudition = [this](const Note &note)
   { auditionDraggedNote(note); };
@@ -1740,6 +1771,11 @@ bool MainComponent::isInferenceBusy() const
 
 MainComponent::~MainComponent()
 {
+  ghostBusListener.reset();
+  ghostBus = nullptr;
+  onReferenceTrackSettingsChanged = nullptr;
+  onGhostSummaryNeedsPublish = nullptr;
+
   // A note-assignment rebuild in flight stops at once (the pool waits for it).
   if (assignmentRebuildCancel)
     assignmentRebuildCancel->store(true);
@@ -4528,6 +4564,7 @@ void MainComponent::afterHistoryChange(bool requiresResynthesis)
   // Update command states (undo/redo availability changed)
   if (commandManager)
     commandManager->commandStatusChanged();
+  notifyGhostSummaryNeedsPublish();
 }
 
 void MainComponent::setEditMode(EditMode mode)
@@ -5486,6 +5523,79 @@ void MainComponent::onExternalProjectMutation(bool noteListChanged)
   pianoRollView.refreshOverview();
   if (commandManager)
     commandManager->commandStatusChanged();
+  notifyGhostSummaryNeedsPublish();
+}
+
+void MainComponent::setReferenceTrackContext(
+    const juce::String& selfInstanceId,
+    pitchnet::ghost::SharedNoteSummaryBus* bus,
+    const std::set<juce::String>& selectedIds,
+    bool showIntervalBadges)
+{
+  ghostBusListener.reset();
+  ghostSelfInstanceId = selfInstanceId;
+  ghostBus = bus;
+  selectedReferenceTrackIds = selectedIds;
+  showGhostIntervalBadges = showIntervalBadges;
+
+  toolbar.setReferenceTracksAvailable(bus != nullptr);
+  toolbar.setShowGhostIntervalBadges(showIntervalBadges);
+  pianoRoll.setShowGhostIntervalBadges(showIntervalBadges);
+
+  if (bus != nullptr)
+  {
+    ghostBusListener = std::make_unique<pitchnet::ghost::SharedNoteSummaryBus::ScopedListener>(
+        bus->addListener([safeThis = juce::Component::SafePointer<MainComponent>(this)]() {
+          if (safeThis != nullptr)
+            safeThis->refreshGhostNoteOverlay();
+        }));
+  }
+
+  refreshGhostNoteOverlay();
+}
+
+void MainComponent::setOnReferenceTrackSettingsChanged(
+    std::function<void(const std::set<juce::String>&, bool)> callback)
+{
+  onReferenceTrackSettingsChanged = std::move(callback);
+}
+
+void MainComponent::setOnGhostSummaryNeedsPublish(std::function<void()> callback)
+{
+  onGhostSummaryNeedsPublish = std::move(callback);
+}
+
+void MainComponent::refreshGhostNoteOverlay()
+{
+  if (ghostBus == nullptr)
+  {
+    toolbar.updateReferenceTracks({});
+    toolbar.setSelectedReferenceTracks({});
+    pianoRoll.setGhostNoteSnapshots({});
+    return;
+  }
+
+  auto siblings = ghostBus->getSiblingSnapshots(ghostSelfInstanceId);
+  std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> activeSelected;
+  std::set<juce::String> liveSelectedIds;
+  for (const auto& snap : siblings)
+  {
+    if (snap && selectedReferenceTrackIds.count(snap->instanceId) > 0)
+    {
+      activeSelected.push_back(snap);
+      liveSelectedIds.insert(snap->instanceId);
+    }
+  }
+
+  toolbar.updateReferenceTracks(std::move(siblings));
+  toolbar.setSelectedReferenceTracks(liveSelectedIds);
+  pianoRoll.setGhostNoteSnapshots(std::move(activeSelected));
+}
+
+void MainComponent::notifyGhostSummaryNeedsPublish()
+{
+  if (onGhostSummaryNeedsPublish)
+    onGhostSummaryNeedsPublish();
 }
 
 bool MainComponent::isInteractiveDragActive() const

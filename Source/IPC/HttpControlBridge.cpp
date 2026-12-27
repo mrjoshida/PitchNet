@@ -248,9 +248,10 @@ bool writeTextFilePosixNoFollow(const juce::File& dir,
 
 HttpControlBridge::HttpControlBridge(IpcBridgeHost& hostIn,
                                      juce::File instancesDirectory,
-                                     bool deferInitialDescriptorPublish)
+                                     bool deferInitialDescriptorPublish,
+                                     juce::String customUuid)
     : host(hostIn),
-      uuid(juce::Uuid().toDashedString()),
+      uuid(customUuid.isNotEmpty() ? std::move(customUuid) : juce::Uuid().toDashedString()),
       instancesDir(std::move(instancesDirectory)),
       descriptorFile(instancesDir.getChildFile(uuid + ".json")),
       deferInitialPublish(deferInitialDescriptorPublish),

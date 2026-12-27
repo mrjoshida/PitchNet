@@ -312,6 +312,7 @@ PianoRollComponent::PianoRollComponent()
   // get no interaction handlers, so drags, hovers and selections on the
   // active region can never show up in them.
   previewNoteRenderer = std::make_unique<NoteRenderer>();
+  ghostOverlayRenderer = std::make_unique<GhostNoteOverlayRenderer>();
   previewCurveRenderer = std::make_unique<PitchCurveRenderer>();
   previewNoteRenderer->setGreyscale(false);
   scrollZoomController = std::make_unique<ScrollZoomController>();
@@ -731,6 +732,8 @@ void PianoRollComponent::paint(juce::Graphics &g)
     drawRegionPreviews(g);
     drawInactiveRegionEdits(g, mainArea);
     drawPinnedTrackNotes(g, mainArea);
+    if (ghostOverlayRenderer)
+      ghostOverlayRenderer->drawGhostNotes(g, *coordMapper, mainArea);
     drawAudioSourceRegionOverlay(g);
     drawLoopOverlay(g);
 
@@ -775,6 +778,9 @@ void PianoRollComponent::paint(juce::Graphics &g)
         pitchToolHandles->draw(g);
       }
     }
+    trackClip.reset();
+    if (ghostOverlayRenderer && project != nullptr)
+      ghostOverlayRenderer->drawIntervalBadges(g, *coordMapper, *project, mainArea);
   }
 
   if (trackGestureActive && trackBoxSelecting) {
@@ -1414,7 +1420,38 @@ void PianoRollComponent::setNoiseVisibility(bool show)
   previewNoteRenderer->setNoiseVisibility(show);
   inactiveLayer = {};
   pinnedLayer = {};
+  if (ghostOverlayRenderer)
+    ghostOverlayRenderer->invalidateCache();
   repaint();
+}
+
+void PianoRollComponent::setGhostNoteSnapshots(
+    std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> snapshots)
+{
+  if (!ghostOverlayRenderer)
+    ghostOverlayRenderer = std::make_unique<GhostNoteOverlayRenderer>();
+  ghostOverlayRenderer->setSnapshots(std::move(snapshots));
+  repaint();
+}
+
+void PianoRollComponent::setShowGhostIntervalBadges(bool show)
+{
+  if (!ghostOverlayRenderer)
+    ghostOverlayRenderer = std::make_unique<GhostNoteOverlayRenderer>();
+  ghostOverlayRenderer->setShowIntervalBadges(show);
+  repaint();
+}
+
+const std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>>&
+PianoRollComponent::getGhostNoteSnapshots() const
+{
+  static const std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> kEmpty;
+  return ghostOverlayRenderer ? ghostOverlayRenderer->getSnapshots() : kEmpty;
+}
+
+bool PianoRollComponent::getShowGhostIntervalBadges() const
+{
+  return ghostOverlayRenderer && ghostOverlayRenderer->getShowIntervalBadges();
 }
 
 void PianoRollComponent::setMidiReferenceNotes(const std::vector<MidiReference::Note>& notes,

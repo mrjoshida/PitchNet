@@ -34,7 +34,8 @@ class HttpControlBridge
 public:
     explicit HttpControlBridge(IpcBridgeHost& host,
                                juce::File instancesDirectory = getDefaultInstancesDir(),
-                               bool deferInitialDescriptorPublish = false);
+                               bool deferInitialDescriptorPublish = false,
+                               juce::String customUuid = {});
     ~HttpControlBridge();
 
     bool start();

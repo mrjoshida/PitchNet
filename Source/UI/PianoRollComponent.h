@@ -11,6 +11,7 @@
 #include "PianoRoll/BoxSelector.h"
 #include "PianoRoll/ChordLane.h"
 #include "PianoRoll/CoordinateMapper.h"
+#include "PianoRoll/GhostNoteOverlayRenderer.h"
 #include "PianoRoll/GridRenderer.h"
 #include "PianoRoll/NoteRenderer.h"
 #include "PianoRoll/PolyphonicNoteLayer.h"
@@ -316,6 +317,14 @@ public:
   void setRegionPreviews(MainViewRegionPreviewList previews);
   std::function<void(const juce::String &)> onInactiveRegionClicked;
 
+  // Multi-instance ghost-note overlay (Spec 2).
+  void setGhostNoteSnapshots(
+      std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> snapshots);
+  void setShowGhostIntervalBadges(bool show);
+  const std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>>&
+  getGhostNoteSnapshots() const;
+  bool getShowGhostIntervalBadges() const;
+
 private:
   enum class NoteRenderPass
   {
@@ -615,6 +624,7 @@ public:
 private:
   std::unique_ptr<PitchCurveRenderer> pitchCurveRenderer;
   std::unique_ptr<NoteRenderer> previewNoteRenderer;
+  std::unique_ptr<GhostNoteOverlayRenderer> ghostOverlayRenderer;
   // Track mode: inactive and pinned clips with a polyphonic take.
   std::unique_ptr<PolyphonicNoteLayer> previewPolyphonicLayer =
       std::make_unique<PolyphonicNoteLayer>();

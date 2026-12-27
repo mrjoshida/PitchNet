@@ -2,6 +2,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 
 #include "../Audio/EditorController.h"
 #include "../Audio/ResampledLoopAudition.h"
@@ -9,6 +10,7 @@
 #include "../Audio/IO/AudioFileManager.h"
 #include "../JuceHeader.h"
 #include "../Models/Project.h"
+#include "../Models/SharedNoteSummaryBus.h"
 #include "../Undo/UndoActions.h"
 #include "CustomMenuBarLookAndFeel.h"
 #include "CustomTitleBar.h"
@@ -314,6 +316,16 @@ public:
   void triggerResynthesis() override; // Triggered by DAW parameter automation
   void onExternalProjectMutation(bool noteListChanged) override;
   bool isInteractiveDragActive() const override;
+  void setReferenceTrackContext(
+      const juce::String& selfInstanceId,
+      pitchnet::ghost::SharedNoteSummaryBus* bus,
+      const std::set<juce::String>& selectedIds,
+      bool showIntervalBadges) override;
+  void setOnReferenceTrackSettingsChanged(
+      std::function<void(const std::set<juce::String>&, bool)> callback) override;
+  void setOnGhostSummaryNeedsPublish(std::function<void()> callback) override;
+  PianoRollComponent& getPianoRollComponent() { return pianoRoll; }
+  ToolbarComponent& getToolbarComponent() { return toolbar; }
 
 private:
   void openFile();
@@ -649,6 +661,16 @@ private:
   // Rebuilds the menu bar and command names after a language change; the
   // child components refresh themselves through their own watchers.
   void refreshLocalisedText();
+  void refreshGhostNoteOverlay();
+  void notifyGhostSummaryNeedsPublish();
+
+  pitchnet::ghost::SharedNoteSummaryBus* ghostBus = nullptr;
+  juce::String ghostSelfInstanceId;
+  std::set<juce::String> selectedReferenceTrackIds;
+  bool showGhostIntervalBadges = false;
+  std::unique_ptr<pitchnet::ghost::SharedNoteSummaryBus::ScopedListener> ghostBusListener;
+  std::function<void(const std::set<juce::String>&, bool)> onReferenceTrackSettingsChanged;
+  std::function<void()> onGhostSummaryNeedsPublish;
 
   // Declared last so it is torn down before what it refreshes.
   LocalisationWatcher languageWatcher{[this] { refreshLocalisedText(); }};

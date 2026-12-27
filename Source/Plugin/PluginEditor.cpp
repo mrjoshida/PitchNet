@@ -296,6 +296,18 @@ PitchNetAudioProcessorEditor::PitchNetAudioProcessorEditor(
   mainView->getComponent()->setWantsKeyboardFocus(true);
   mainView->getComponent()->setMouseClickGrabsKeyboardFocus(true);
   audioProcessor.setMainComponent(mainView.get());
+  mainView->setReferenceTrackContext(
+      audioProcessor.getInstanceUuid(),
+      &pitchnet::ghost::SharedNoteSummaryBus::getInstance(),
+      audioProcessor.getSelectedReferenceTrackIds(),
+      audioProcessor.getShowGhostIntervalBadges());
+  mainView->setOnReferenceTrackSettingsChanged(
+      [this](const std::set<juce::String> &selectedIds, bool showBadges) {
+        audioProcessor.setReferenceTrackSettings(selectedIds, showBadges);
+      });
+  mainView->setOnGhostSummaryNeedsPublish([this]() {
+    audioProcessor.publishGhostNoteSummary();
+  });
   addMouseListener(this, true);
 
 #if JucePlugin_Enable_ARA
@@ -369,6 +381,9 @@ PitchNetAudioProcessorEditor::~PitchNetAudioProcessorEditor() {
 
   removeMouseListener(this);
   if (ownsProcessorMainView) {
+    mainView->setOnReferenceTrackSettingsChanged(nullptr);
+    mainView->setOnGhostSummaryNeedsPublish(nullptr);
+    mainView->setReferenceTrackContext({}, nullptr, {}, false);
     // Preview/audition is editor-owned in non-ARA mode. Do not leave its
     // per-sample rendering path active after the controls that stop it are gone.
     audioProcessor.stopPluginAudition();

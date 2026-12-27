@@ -7,8 +7,10 @@
 #include "../Utils/UI/Theme.h"
 #include "Buttons.h"
 #include "PolyphonicSelectionBar.h"
+#include "ReferenceTrackControl.h"
 #include "ScaleSelectionControl.h"
 #include <optional>
+#include <set>
 
 // Forward declaration - EditMode is defined in PianoRollComponent.h
 enum class EditMode;
@@ -148,6 +150,17 @@ public:
     void setTrackViewAvailable(bool available);
     void setTrackViewMode(bool track);
     std::function<void(bool)> onTrackViewModeChanged; // true = Track mode
+
+    // Multi-instance ghost-note overlay reference track selector.
+    void setReferenceTracksAvailable(bool available);
+    void updateReferenceTracks(
+        std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> siblings);
+    void setSelectedReferenceTracks(std::set<juce::String> selectedIds);
+    void setShowGhostIntervalBadges(bool show);
+    ReferenceTrackControl& getReferenceTrackControl() { return referenceTrackButton; }
+    std::function<void(const juce::String&, bool)> onReferenceTrackToggled;
+    std::function<void(bool)> onGhostIntervalBadgesChanged;
+    std::function<void()> onReferenceTracksCleared;
     // Note: Removed onRender - Melodyne-style: edits automatically trigger real-time processing
 
 private:
@@ -177,6 +190,8 @@ private:
     PolyphonicSelectionBar selectionBar;
     ToggleButton followButton;
     ScaleSelectionControl scaleSelectionButton;
+    ReferenceTrackControl referenceTrackButton;
+    bool referenceTracksAvailable = false;
     Button quantizeButton;
     // Resources/images/assign.png.
     ToggleButton noteAssignButton;

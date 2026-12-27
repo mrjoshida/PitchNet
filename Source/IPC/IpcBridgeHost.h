@@ -23,6 +23,7 @@ class IpcBridgeHost
 public:
     virtual ~IpcBridgeHost() = default;
 
+    virtual juce::String getInstanceUuid() const { return {}; }
     virtual juce::String getTrackName() const = 0;
     virtual juce::String getPluginFormat() const = 0;
     virtual double getSampleRate() const = 0;

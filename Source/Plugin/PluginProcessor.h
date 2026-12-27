@@ -5,7 +5,10 @@
 #include "../JuceHeader.h"
 #include "../Models/AnalysisMode.h"
 #include "../UI/IMainView.h"
+#include "../Models/SharedNoteSummaryBus.h"
 #include "../Undo/PitchUndoManager.h"
+#include <optional>
+#include <set>
 #include "HostCompatibility.h"
 #include "NonAraCaptureController.h"
 #include <atomic>
@@ -202,6 +205,15 @@ public:
   }
   void refreshAtomicHasCachedProject() noexcept;
   void updateHeadlessAudioSnapshot(const Project *project);
+
+  // Multi-instance ghost-note overlay (Spec 2, upstream-clean, zero IPC dependency).
+  const juce::String &getInstanceUuid() const noexcept { return instanceUuid; }
+  std::set<juce::String> getSelectedReferenceTrackIds() const;
+  bool getShowGhostIntervalBadges() const noexcept { return showGhostIntervalBadges; }
+  void setReferenceTrackSettings(std::set<juce::String> selectedIds, bool showIntervalBadges);
+  void publishGhostNoteSummary();
+  void publishGhostNoteSummaryAsync();
+  void removeGhostNoteSummary();
 
 #if JucePlugin_Enable_ARA
   juce::AudioProcessorARAExtension *getARAClientExtensions();
@@ -724,6 +736,13 @@ private:
   friend class pitchnet::ipc::ProcessorIpcBridge;
   mutable juce::SpinLock hostTrackNameLock;
   juce::String hostTrackName;
+  std::optional<juce::Colour> hostTrackColour;
+  juce::String instanceUuid = juce::Uuid().toDashedString();
+  std::set<juce::String> selectedReferenceTrackIds;
+  bool showGhostIntervalBadges = false;
+  std::shared_ptr<std::atomic<bool>> ghostPublishAlive =
+      std::make_shared<std::atomic<bool>>(true);
+  std::atomic<bool> ghostPublishPending{false};
   std::atomic<bool> atomicHasEditor{false};
   std::atomic<bool> atomicHasCachedProject{false};
   std::atomic<bool> atomicHasHydratedProject{false};
