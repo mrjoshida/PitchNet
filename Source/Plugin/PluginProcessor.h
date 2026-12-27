@@ -120,7 +120,8 @@ public:
   void setOriginalPlayback(bool enabled);
 
   void requestPluginProjectRender(const Project &project,
-                                  PitchNetAudioModification* target = nullptr);
+                                  PitchNetAudioModification* target = nullptr,
+                                  bool forceActiveAraRegion = false);
   // The user's choice of mode for the active clip's track: every clip on the
   // track is analysed again in it (their edits are discarded).
   void changeAraTrackAnalysisMode(const AnalysisModeState &next);

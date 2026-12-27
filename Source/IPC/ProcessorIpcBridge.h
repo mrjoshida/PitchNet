@@ -37,6 +37,7 @@ public:
     int getRegionCount() const override;
     double getTimelineOffsetSeconds() const override;
     bool isInteractiveDragActive() const override;
+    bool isActiveProjectHydratedForEditing() const override;
     juce::String getActiveRegionKey() const override;
 
     Project* getActiveProject() override;

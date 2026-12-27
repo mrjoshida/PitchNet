@@ -26,4 +26,7 @@ void showPopup(juce::Component *parent,
 // Cancels the active preview, if any, and removes its popup.
 void dismissPopup();
 
+// Returns true while a pitch macro popup is open and not yet finished.
+bool isOpen();
+
 } // namespace QuantizePitchDialog

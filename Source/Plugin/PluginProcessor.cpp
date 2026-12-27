@@ -719,7 +719,7 @@ void PitchNetAudioProcessor::processBlockBypassed(
 #endif
 
   // Transport sync still runs when bypassed so cursor stays in sync
-  transportController.processBlock(getPlayHead(), hostSampleRate);
+  transportController.processBlock(getPlayHead(), getHostSampleRate());
 
   // Input passes through unchanged (buffer already contains input)
 }
@@ -1952,11 +1952,15 @@ void PitchNetAudioProcessor::refreshOriginalPlayback() {
 }
 
 void PitchNetAudioProcessor::requestPluginProjectRender(
-    const Project &projectToRender, PitchNetAudioModification* target) {
+    const Project &projectToRender, PitchNetAudioModification* target,
+    bool forceActiveAraRegion) {
   bool renderActiveAraRegion = false;
 #if JucePlugin_Enable_ARA
   renderActiveAraRegion =
-      target != nullptr || (canvasShowsActiveAraRegion && activeRegionKey.isNotEmpty());
+      target != nullptr ||
+      ((canvasShowsActiveAraRegion || forceActiveAraRegion) && activeRegionKey.isNotEmpty());
+#else
+  juce::ignoreUnused(forceActiveAraRegion);
 #endif
 
   if (renderActiveAraRegion) {
@@ -2080,8 +2084,15 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
             else
               araRegions[renderRegionKey].project =
                   std::make_unique<Project>(*renderedProject);
-            if (renderRegionKey == activeRegionKey)
+            if (renderRegionKey == activeRegionKey) {
+              if (araAnalysisProjectSnapshot != nullptr)
+                *araAnalysisProjectSnapshot = *renderedProject;
+              else
+                araAnalysisProjectSnapshot =
+                    std::make_unique<Project>(*renderedProject);
+              invalidateAraAnalysisProjectJson();
               publishPersistentProjectSnapshot(*renderedProject);
+            }
 
             if (renderModification != nullptr) {
               juce::MemoryBlock projectArchive;

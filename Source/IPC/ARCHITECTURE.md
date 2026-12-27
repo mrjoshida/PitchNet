@@ -9,11 +9,12 @@ All fork-specific IPC code lives strictly under `Source/IPC/` so upstream PR can
 3. `IpcBridgeHost.h` - Abstract host adapter interface decouples HTTP/JSON routing and `NoteEditEngine` from `PitchNetAudioProcessor`, enabling deterministic unit and integration testing without a live DAW or ONNX runtime.
 4. `NoteEditEngine.h/.cpp` - Message-thread inspection and undoable mutation engine operating on `Project&` and `PitchUndoManager&`:
    - `buildStateJson()` / `buildNotesJson()` matching Spec 1 schemas verbatim.
-   - `applyEditBatch()` supporting `move_pitch`, `scale_drift`, `shift_formant`, `set_gain`, `split_at`, and `merge_ids`, bundled into a single `CompositeUndoAction` on `PitchUndoManager` so each HTTP batch is one atomic `Cmd+Z` step.
-   - `applyQuantize()` supporting scale-aware `scale_pcs`, `center_pct` (0..100), and `drift_pct` (0..100 drift reduction, `pitchDrift = 1.0 - drift_pct/100`), committed via `PitchCenterCorrectionAction`.
+   - `applyEditBatch()` supporting `move_pitch`, `scale_drift`, `shift_formant`, `set_gain`, `split_at`, and `merge_ids`, bundled into a single `IpcEditUndoAction` on `PitchUndoManager` so each HTTP batch is one atomic `Cmd+Z` step.
+   - `applyQuantize()` supporting scale-aware `scale_pcs`, `center_pct` (0..100), and `drift_pct` (0..100 drift reduction, `pitchDrift = 1.0 - drift_pct/100`), committed via `IpcQuantizeUndoAction`.
+   - Both undo actions override `ownsProjectContext()` and `belongsToContext(regionKey)` so track undo managers keep them intact across editor open/close cycles and prune them cleanly when an ARA modification is deleted.
    - Rebuilds F0/base curves (`PitchCurveProcessor::rebuildBaseFromNotes`), marks dirty render ranges (`Project::markNoteEditDirtyRange`), and invokes the host's resynthesis/UI refresh callback.
-5. `HttpControlBridge.h/.cpp` - Owns the background `cpp-httplib` listener thread, atomic `/tmp/pitchnet/instances/<uuid>.json` descriptor creation/update/removal (with `PITCHNET_IPC_DIR` override for isolated tests), and shutdown-safe `juce::MessageManager::callAsync` marshalling.
-6. `ProcessorIpcBridge.h/.cpp` - Connects `PitchNetAudioProcessor` (both editor-open and headless ARA/non-ARA modes) to `HttpControlBridge`.
+5. `HttpControlBridge.h/.cpp` - Owns the background `cpp-httplib` listener thread (with `CPPHTTPLIB_USE_POLL` on non-Windows hosts to avoid `FD_SETSIZE` failures and `keep_alive_max_count(1)` to eliminate unread-body keep-alive request smuggling), atomic `/tmp/pitchnet/instances/<uuid>.json` descriptor creation/update/removal (with `PITCHNET_IPC_DIR` override for isolated tests and POSIX `0700`/non-group-world-writable directory checks), and shutdown-safe `juce::MessageManager::callAsync` marshalling.
+6. `ProcessorIpcBridge.h/.cpp` - Connects `PitchNetAudioProcessor` (both editor-open and headless ARA/non-ARA modes, routing headless ARA undo actions to `trackUndoManagers` and guarding unhydrated ARA archive shells) to `HttpControlBridge`.
 
 ## Thread Safety & Shutdown Guarantees
 - **Audio thread (`processBlock` / `processBlockBypassed`):** Zero blocking I/O, zero IPC mutexes, zero JSON parsing. Playhead position and BPM are read lock-free via `PluginTransportController` atomics.

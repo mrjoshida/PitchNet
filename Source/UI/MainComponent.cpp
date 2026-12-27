@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "Dialogs/QuantizePitchDialog.h"
 #include "Accessibility/PianoRollAccessibilityController.h"
 #include "Accessibility/ScreenReaderAnnouncer.h"
 #include "GpuDeviceList.h"
@@ -4474,6 +4475,9 @@ void MainComponent::undo()
   pianoRoll.flushPendingAccessibilityCommit();
   // Restore any transient anchor preview before changing history.
   pianoRoll.cancelPitchDrawingPreview();
+  QuantizePitchDialog::dismissPopup();
+  if (pianoRoll.isInteractiveDragActive())
+    return;
 
   if (undoManager && undoManager->canUndo())
   {
@@ -4491,6 +4495,9 @@ void MainComponent::redo()
   pianoRoll.flushPendingAccessibilityCommit();
   // Restore any transient anchor preview before changing history.
   pianoRoll.cancelPitchDrawingPreview();
+  QuantizePitchDialog::dismissPopup();
+  if (pianoRoll.isInteractiveDragActive())
+    return;
 
   if (undoManager && undoManager->canRedo())
   {
@@ -5473,6 +5480,7 @@ void MainComponent::onExternalProjectMutation(bool noteListChanged)
   if (noteListChanged)
     pianoRoll.noteListChanged();
   parameterPanel.updateFromNote();
+  pianoRoll.invalidateWaveformCache();
   pianoRoll.invalidateBasePitchCache();
   pianoRoll.repaint();
   pianoRollView.refreshOverview();
@@ -5482,7 +5490,7 @@ void MainComponent::onExternalProjectMutation(bool noteListChanged)
 
 bool MainComponent::isInteractiveDragActive() const
 {
-  return pianoRoll.isInteractiveDragActive();
+  return QuantizePitchDialog::isOpen() || pianoRoll.isInteractiveDragActive();
 }
 
 void MainComponent::setTrackViewModeAvailable(bool available) {

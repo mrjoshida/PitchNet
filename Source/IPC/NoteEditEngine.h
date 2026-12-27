@@ -20,6 +20,7 @@ struct EditContext
 {
     double timelineOffsetSeconds = 0.0;
     bool isInteractiveDragActive = false;
+    juce::String regionKey;
     std::shared_ptr<std::atomic<bool>> hostAlive;
     std::function<Project*()> resolveProject;
     std::function<void(Project&, bool noteListChanged, bool needsResynthesis)> onChanged;

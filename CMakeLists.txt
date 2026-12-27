@@ -499,6 +499,9 @@ target_link_libraries(pitchnet_ipc PUBLIC
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags)
 target_compile_features(pitchnet_ipc PUBLIC cxx_std_17)
+if(NOT WIN32)
+    target_compile_definitions(pitchnet_ipc PUBLIC CPPHTTPLIB_USE_POLL)
+endif()
 
 # Enable fast-math for release builds on non-MSVC compilers
 if(NOT MSVC)

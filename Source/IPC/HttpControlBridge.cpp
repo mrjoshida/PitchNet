@@ -1,5 +1,8 @@
 #include "HttpControlBridge.h"
 
+#if !defined(_WIN32) && !defined(CPPHTTPLIB_USE_POLL)
+#define CPPHTTPLIB_USE_POLL
+#endif
 #include "httplib.h"
 
 #include <algorithm>
@@ -142,7 +145,8 @@ bool ensureSafePosixDirectory(const juce::File& dir)
         const auto parentPath = parent.getFullPathName().toStdString();
         if (::lstat(parentPath.c_str(), &parentSt) != 0)
             return false;
-        if (S_ISLNK(parentSt.st_mode) || !S_ISDIR(parentSt.st_mode) || parentSt.st_uid != ::geteuid())
+        if (S_ISLNK(parentSt.st_mode) || !S_ISDIR(parentSt.st_mode) ||
+            parentSt.st_uid != ::geteuid() || (parentSt.st_mode & 0022) != 0)
             return false;
     }
 
@@ -152,7 +156,7 @@ bool ensureSafePosixDirectory(const juce::File& dir)
         return false;
     if (S_ISLNK(finalSt.st_mode) || !S_ISDIR(finalSt.st_mode))
         return false;
-    if (finalSt.st_uid != ::geteuid())
+    if (finalSt.st_uid != ::geteuid() || (finalSt.st_mode & 0022) != 0)
         return false;
 
     return true;
@@ -237,7 +241,7 @@ bool HttpControlBridge::start()
     server->set_read_timeout(1, 0);
     server->set_write_timeout(2, 0);
     server->set_keep_alive_timeout(1);
-    server->set_keep_alive_max_count(16);
+    server->set_keep_alive_max_count(1);
     server->set_payload_max_length(kMaxPayloadBytes);
 
     const int port = server->bind_to_any_port("127.0.0.1");
@@ -248,29 +252,59 @@ bool HttpControlBridge::start()
     }
 
     server->set_pre_routing_handler([port](const httplib::Request& req, httplib::Response& res) {
-        if (req.has_header("Origin") && !req.get_header_value("Origin").empty())
+        if (req.get_header_value_count("Origin") > 0)
         {
             writeJsonResponse(res, 403, makeErrorJson("Cross-origin requests are forbidden."));
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (req.has_header("Host") && !isAllowedHostHeader(req.get_header_value("Host"), port))
+        const auto hostCount = req.get_header_value_count("Host");
+        if (hostCount > 1)
+        {
+            writeJsonResponse(res, 403, makeErrorJson("Duplicate Host headers are forbidden."));
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (hostCount == 0 && req.version == "HTTP/1.1")
+        {
+            writeJsonResponse(res, 400, makeErrorJson("Host header is required for HTTP/1.1 requests."));
+            return httplib::Server::HandlerResponse::Handled;
+        }
+        if (hostCount == 1 && !isAllowedHostHeader(req.get_header_value("Host"), port))
         {
             writeJsonResponse(res, 403, makeErrorJson("Invalid Host header."));
             return httplib::Server::HandlerResponse::Handled;
         }
         if (req.method == "POST")
         {
-            if (!hasJsonContentType(req.get_header_value("Content-Type")))
+            if (req.get_header_value_count("Content-Type") != 1 ||
+                !hasJsonContentType(req.get_header_value("Content-Type")))
             {
                 writeJsonResponse(res, 415, makeErrorJson("Content-Type must be application/json."));
                 return httplib::Server::HandlerResponse::Handled;
             }
-            if (req.has_header("Transfer-Encoding") || !req.has_header("Content-Length"))
+            if (req.get_header_value_count("Transfer-Encoding") > 0)
+            {
+                writeJsonResponse(res, 411, makeErrorJson("Transfer-Encoding is not supported; Content-Length is required."));
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            const auto clCount = req.get_header_value_count("Content-Length");
+            if (clCount == 0)
             {
                 writeJsonResponse(res, 411, makeErrorJson("Content-Length is required for POST requests."));
                 return httplib::Server::HandlerResponse::Handled;
             }
+            if (clCount > 1)
+            {
+                writeJsonResponse(res, 400, makeErrorJson("Duplicate Content-Length headers are forbidden."));
+                return httplib::Server::HandlerResponse::Handled;
+            }
             const auto lenHeader = req.get_header_value("Content-Length");
+            const bool allDigits = !lenHeader.empty() &&
+                std::all_of(lenHeader.begin(), lenHeader.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+            if (!allDigits)
+            {
+                writeJsonResponse(res, 400, makeErrorJson("Invalid Content-Length header."));
+                return httplib::Server::HandlerResponse::Handled;
+            }
             try
             {
                 std::size_t parsedPos = 0;
@@ -298,6 +332,41 @@ bool HttpControlBridge::start()
     registerRoutes(*server, port);
 
     boundPort.store(port);
+
+    auto* rawServer = server.get();
+    try
+    {
+        serverThread = std::thread([rawServer]() {
+            try
+            {
+                rawServer->listen_after_bind();
+            }
+            catch (...)
+            {
+                rawServer->decommission();
+            }
+        });
+    }
+    catch (...)
+    {
+        {
+            std::lock_guard<std::mutex> lock(newState->mutex);
+            newState->stopping = true;
+            newState->alive.store(false);
+        }
+        newState->cv.notify_all();
+        server.reset();
+        boundPort.store(0);
+        return false;
+    }
+
+    server->wait_until_ready();
+    if (!server->is_running())
+    {
+        stop();
+        return false;
+    }
+
     running.store(true);
 
     auto* mm = juce::MessageManager::getInstanceWithoutCreating();
@@ -308,29 +377,6 @@ bool HttpControlBridge::start()
     }
     if (!onMessageThread)
         descriptorRefresher.trigger();
-
-    auto* rawServer = server.get();
-    serverThread = std::thread([rawServer]() {
-        try
-        {
-            rawServer->listen_after_bind();
-        }
-        catch (...)
-        {
-            rawServer->decommission();
-        }
-    });
-    server->wait_until_ready();
-    if (!server->is_running())
-    {
-        if (serverThread.joinable())
-            serverThread.join();
-        server.reset();
-        running.store(false);
-        boundPort.store(0);
-        removeDescriptorFile();
-        return false;
-    }
 
     return true;
 }
@@ -382,6 +428,13 @@ void HttpControlBridge::refreshDescriptor()
     if (!running.load())
         return;
 
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr || !mm->isThisTheMessageThread())
+    {
+        refreshDescriptorAsync();
+        return;
+    }
+
     std::shared_ptr<SharedState> state;
     {
         std::lock_guard<std::mutex> lock(statePtrMutex);
@@ -397,9 +450,7 @@ void HttpControlBridge::refreshDescriptor()
             return;
     }
 
-    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
-    const bool onMessageThread = (mm != nullptr && mm->isThisTheMessageThread());
-    writeDescriptorAtomic(captureMetadata(onMessageThread));
+    writeDescriptorAtomic(captureMetadata(true));
 }
 
 void HttpControlBridge::refreshDescriptorAsync()
@@ -478,6 +529,7 @@ EditContext HttpControlBridge::makeEditContext(const std::shared_ptr<SharedState
     ctx.isInteractiveDragActive = host.isInteractiveDragActive();
     ctx.hostAlive = std::shared_ptr<std::atomic<bool>>(state, &state->alive);
     const auto regionKey = host.getActiveRegionKey();
+    ctx.regionKey = regionKey;
     ctx.resolveProject = [this, state, regionKey]() -> Project* {
         if (!state->alive.load())
             return nullptr;
@@ -606,6 +658,8 @@ void HttpControlBridge::registerRoutes(httplib::Server& srv, int)
             auto* project = host.getActiveProject();
             if (project == nullptr)
                 return {409, makeErrorJson("No analyzed project is active in this PitchNet instance.")};
+            if (!host.isActiveProjectHydratedForEditing())
+                return {409, makeErrorJson("Active project audio is not yet hydrated; open the region or trigger analysis before editing.")};
 
             return NoteEditEngine::applyEditBatch(
                 *project,
@@ -629,6 +683,8 @@ void HttpControlBridge::registerRoutes(httplib::Server& srv, int)
             auto* project = host.getActiveProject();
             if (project == nullptr)
                 return {409, makeErrorJson("No analyzed project is active in this PitchNet instance.")};
+            if (!host.isActiveProjectHydratedForEditing())
+                return {409, makeErrorJson("Active project audio is not yet hydrated; open the region or trigger analysis before editing.")};
 
             return NoteEditEngine::applyQuantize(
                 *project,

@@ -15,6 +15,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if !JUCE_WINDOWS
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -25,8 +32,7 @@ constexpr int kNumNotes = 4;
 void populateTestProject(Project& project, const std::vector<float>& midiNotes, double timelineOffsetSec = 0.0)
 {
     project.clearNotes();
-    project.setProjectKey(7, ScaleMode::Major); // G major
-    project.setScaleMode(ScaleMode::Major);
+    project.setProjectKey(7, ScaleMode::Major); // G major; leave scaleMode at default Chromatic UI toggle
     project.setTimelineTempoBpm(124.0);
 
     const int n = static_cast<int>(midiNotes.size());
@@ -79,6 +85,8 @@ public:
     int getRegionCount() const override { return project ? 1 : 0; }
     double getTimelineOffsetSeconds() const override { return timelineOffsetSec; }
     bool isInteractiveDragActive() const override { return dragActive; }
+    bool isActiveProjectHydratedForEditing() const override { return hydrated; }
+    juce::String getActiveRegionKey() const override { return regionKey; }
 
     Project* getActiveProject() override { return project.get(); }
     PitchUndoManager* getActiveUndoManager() override { return &undoManager; }
@@ -105,6 +113,8 @@ public:
     double playheadSec = 2.5;
     double timelineOffsetSec = 0.0;
     bool dragActive = false;
+    bool hydrated = true;
+    juce::String regionKey;
     std::unique_ptr<Project> project;
     PitchUndoManager undoManager{100};
     int editNotifications = 0;
@@ -158,20 +168,19 @@ void runServeFixtureMode(const juce::File& instancesDir)
         std::fill(labels.begin(), labels.end(), breathsibilance::Breath);
     }
 
-    MockBridgeHost chromHost("Chromatic Track", 48000.0);
-    chromHost.project = std::make_unique<Project>();
-    populateTestProject(*chromHost.project, {60.0f, 62.0f});
-    chromHost.project->setScaleMode(ScaleMode::Chromatic);
-    chromHost.project->setPreferredScaleMode(ScaleMode::Chromatic);
+    MockBridgeHost pentHost("Pentatonic Track", 48000.0);
+    pentHost.project = std::make_unique<Project>();
+    populateTestProject(*pentHost.project, {60.0f, 62.0f});
+    pentHost.project->setProjectKey(0, ScaleMode::MajorPentatonic);
 
     pitchnet::ipc::HttpControlBridge leadBridge(leadHost, instancesDir);
     pitchnet::ipc::HttpControlBridge harmBridge(harmHost, instancesDir);
     pitchnet::ipc::HttpControlBridge breathBridge(breathHost, instancesDir);
-    pitchnet::ipc::HttpControlBridge chromBridge(chromHost, instancesDir);
+    pitchnet::ipc::HttpControlBridge pentBridge(pentHost, instancesDir);
     CHECK(leadBridge.start());
     CHECK(harmBridge.start());
     CHECK(breathBridge.start());
-    CHECK(chromBridge.start());
+    CHECK(pentBridge.start());
 
     std::cout << "READY " << leadBridge.getPort() << " " << harmBridge.getPort() << std::endl;
 
@@ -190,7 +199,7 @@ void runServeFixtureMode(const juce::File& instancesDir)
     leadBridge.stop();
     harmBridge.stop();
     breathBridge.stop();
-    chromBridge.stop();
+    pentBridge.stop();
 }
 
 void runAutomatedSuite()
@@ -603,6 +612,180 @@ void runAutomatedSuite()
                 CHECK(res != nullptr && res->status == 409);
             }
 
+            // 15b. Security & edge-case regressions (C1, C2, H1, H2, M3, L1)
+            {
+                juce::int64 firstId = 0;
+                invokeOnMessageThread([&]() {
+                    host.project = std::make_unique<Project>();
+                    populateTestProject(*host.project, {67.25f, 68.80f, 71.00f, 72.00f});
+                    firstId = host.project->getNotes().front().getId();
+                    host.dragActive = false;
+                    host.hydrated = true;
+                    host.regionKey = "mod_region_42";
+                });
+                const std::string firstIdStr = std::to_string(firstId);
+
+                // M3: GET /state reports detected/project key & scale even when scaleMode is default Chromatic
+                auto stRes = cli.Get("/state");
+                CHECK(stRes != nullptr && stRes->status == 200);
+                const auto stJson = parseJsonOrFail(stRes->body);
+                CHECK(stJson.getProperty("key", "").toString() == "G");
+                CHECK(stJson.getProperty("scale", "").toString() == "major");
+
+                // C2: Non-structural edit and quantize rejected with 409 while drag/popup active
+                invokeOnMessageThread([&]() { host.dragActive = true; });
+                auto dragEdit = cli.Post(
+                    "/notes/edit",
+                    "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + firstIdStr + "],\"value\":2.0}]}",
+                    "application/json");
+                CHECK(dragEdit != nullptr && dragEdit->status == 409);
+                auto dragQuant = cli.Post("/notes/quantize", "{\"center_pct\":100}", "application/json");
+                CHECK(dragQuant != nullptr && dragQuant->status == 409);
+                invokeOnMessageThread([&]() { host.dragActive = false; });
+
+                // H1: Unhydrated project rejected with 409
+                invokeOnMessageThread([&]() { host.hydrated = false; });
+                auto unhydEdit = cli.Post(
+                    "/notes/edit",
+                    "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + firstIdStr + "],\"value\":2.0}]}",
+                    "application/json");
+                CHECK(unhydEdit != nullptr && unhydEdit->status == 409);
+                auto unhydQuant = cli.Post("/notes/quantize", "{\"center_pct\":100}", "application/json");
+                CHECK(unhydQuant != nullptr && unhydQuant->status == 409);
+                invokeOnMessageThread([&]() { host.hydrated = true; });
+
+                // L1: BatchSnapshot restores audioData.baseF0 on rollback after split_at + failing op
+                std::vector<float> baseF0Before;
+                invokeOnMessageThread([&]() {
+                    baseF0Before = host.project->getAudioData().baseF0;
+                });
+                const double splitSec = static_cast<double>(framesToSeconds(kNoteFrames / 2));
+                const std::string failBatch =
+                    "{\"ops\":["
+                    "{\"type\":\"move_pitch\",\"ids\":[" + firstIdStr + "],\"value\":3.0},"
+                    "{\"type\":\"split_at\",\"ids\":[" + firstIdStr + "],\"value\":" + std::to_string(splitSec) + "},"
+                    "{\"type\":\"bogus_op\",\"ids\":[" + firstIdStr + "]}"
+                    "]}";
+                auto failRes = cli.Post("/notes/edit", failBatch, "application/json");
+                CHECK(failRes != nullptr && failRes->status == 400);
+                invokeOnMessageThread([&]() {
+                    CHECK(host.project->getAudioData().baseF0 == baseF0Before);
+                    CHECK(host.project->getNotes().size() == kNumNotes);
+                });
+
+                // H2: ownsProjectContext() survives decorateAction returning nullptr, and removeContext prunes it
+                invokeOnMessageThread([&]() {
+                    host.undoManager.clear();
+                    host.undoManager.decorateAction = [](std::unique_ptr<UndoableAction> a) {
+                        return a->ownsProjectContext() ? std::move(a) : std::unique_ptr<UndoableAction>{};
+                    };
+                });
+                auto ownedEdit = cli.Post(
+                    "/notes/edit",
+                    "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + firstIdStr + "],\"value\":1.0}]}",
+                    "application/json");
+                CHECK(ownedEdit != nullptr && ownedEdit->status == 200);
+                auto ownedQuant = cli.Post(
+                    "/notes/quantize",
+                    "{\"note_ids\":[" + firstIdStr + "],\"center_pct\":50}",
+                    "application/json");
+                CHECK(ownedQuant != nullptr && ownedQuant->status == 200);
+                invokeOnMessageThread([&]() {
+                    CHECK(host.undoManager.canUndo());
+                    host.undoManager.removeContext("other_region");
+                    CHECK(host.undoManager.canUndo());
+                    host.undoManager.removeContext("mod_region_42");
+                    CHECK(!host.undoManager.canUndo());
+                    host.undoManager.decorateAction = nullptr;
+                });
+
+                // C1: Raw TCP keep-alive smuggling + duplicate/signed headers must be rejected
+#if !JUCE_WINDOWS
+                auto sendRawTcp = [port](const std::string& raw) -> std::string {
+                    const int sock = ::socket(AF_INET, SOCK_STREAM, 0);
+                    CHECK(sock >= 0);
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_port = htons(static_cast<uint16_t>(port));
+                    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    CHECK(::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+                    const char* ptr = raw.data();
+                    std::size_t rem = raw.size();
+                    while (rem > 0)
+                    {
+                        const ssize_t n = ::send(sock, ptr, rem, 0);
+                        CHECK(n > 0);
+                        ptr += n;
+                        rem -= static_cast<std::size_t>(n);
+                    }
+                    std::string resp;
+                    char buf[4096];
+                    for (;;)
+                    {
+                        const ssize_t n = ::recv(sock, buf, sizeof(buf), 0);
+                        if (n <= 0)
+                            break;
+                        resp.append(buf, static_cast<std::size_t>(n));
+                    }
+                    ::close(sock);
+                    return resp;
+                };
+
+                float pitchBeforeSmuggle = 0.0f;
+                invokeOnMessageThread([&]() {
+                    if (auto* n = host.project->findNoteById(firstId))
+                        pitchBeforeSmuggle = n->getMidiNote();
+                });
+
+                const std::string smuggledJson =
+                    "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[" + firstIdStr + "],\"value\":12}]}";
+                const std::string smuggledBody =
+                    "POST /notes/edit HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: " + std::to_string(smuggledJson.size()) + "\r\n"
+                    "Connection: close\r\n\r\n" + smuggledJson;
+                const std::string outerReq =
+                    "POST /notes/edit HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                    "Origin: https://evil.example\r\n"
+                    "Content-Type: text/plain\r\n"
+                    "Content-Length: " + std::to_string(smuggledBody.size()) + "\r\n"
+                    "Connection: keep-alive\r\n\r\n" + smuggledBody;
+                const auto smuggleResp = sendRawTcp(outerReq);
+                CHECK(smuggleResp.find("403") != std::string::npos);
+                CHECK(smuggleResp.find("200 OK") == std::string::npos);
+                invokeOnMessageThread([&]() {
+                    auto* n = host.project->findNoteById(firstId);
+                    CHECK(n != nullptr && std::abs(n->getMidiNote() - pitchBeforeSmuggle) < 0.001f);
+                });
+
+                const std::string dupOrigin =
+                    "GET /state HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                    "Origin: \r\n"
+                    "Origin: https://evil.example\r\n"
+                    "Connection: close\r\n\r\n";
+                CHECK(sendRawTcp(dupOrigin).find("403") != std::string::npos);
+
+                const std::string dupHost =
+                    "GET /state HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                    "Host: evil.example\r\n"
+                    "Connection: close\r\n\r\n";
+                CHECK(sendRawTcp(dupHost).find("403") != std::string::npos);
+
+                const std::string signedLen =
+                    "POST /notes/edit HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Content-Length: +10\r\n"
+                    "Connection: close\r\n\r\n"
+                    "{\"ops\":[]}";
+                CHECK(sendRawTcp(signedLen).find("400") != std::string::npos);
+#endif
+            }
+
             workerPassed.store(true);
         }
         catch (const std::exception& e)
@@ -643,6 +826,20 @@ void runAutomatedSuite()
 
     bridge.reset();
     CHECK(!descriptorFile.existsAsFile());
+
+#if !JUCE_WINDOWS
+    // 17. M2: Group/world-writable descriptor directory must be rejected
+    {
+        const auto unsafeDir = tempDir.getChildFile("world_writable");
+        unsafeDir.createDirectory();
+        CHECK(::chmod(unsafeDir.getFullPathName().toRawUTF8(), 0777) == 0);
+        pitchnet::ipc::HttpControlBridge unsafeBridge(host, unsafeDir);
+        CHECK(unsafeBridge.start());
+        CHECK(!unsafeBridge.getDescriptorFile().existsAsFile());
+        unsafeBridge.stop();
+    }
+#endif
+
     tempDir.deleteRecursively();
 
     std::cout << "HttpControlBridgeTests passed!\n";

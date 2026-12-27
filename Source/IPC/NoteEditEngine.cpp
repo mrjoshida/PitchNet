@@ -135,12 +135,14 @@ public:
                       std::function<Project*()> resolveProjectIn,
                       std::function<void(Project&, bool, bool)> onChangedIn,
                       std::vector<StepRecord> stepsIn,
-                      juce::String nameIn)
+                      juce::String nameIn,
+                      juce::String regionKeyIn)
         : hostAlive(std::move(hostAliveIn)),
           resolveProject(std::move(resolveProjectIn)),
           onChanged(std::move(onChangedIn)),
           steps(std::move(stepsIn)),
-          name(std::move(nameIn))
+          name(std::move(nameIn)),
+          regionKey(std::move(regionKeyIn))
     {
     }
 
@@ -148,6 +150,11 @@ public:
     void redo() override { apply(true); }
 
     juce::String getName() const override { return name; }
+    bool ownsProjectContext() const override { return true; }
+    bool belongsToContext(const juce::String& key) const override
+    {
+        return regionKey.isNotEmpty() && regionKey == key;
+    }
 
     // Return false because our own callback handles resynthesis and UI refresh.
     // Returning true causes MainComponent::afterHistoryChange() to fire a second
@@ -180,6 +187,7 @@ private:
             {
                 case StepRecord::Kind::MovePitch:
                 {
+                    bool matched = false;
                     for (const auto& entry : step.moveEntries)
                     {
                         if (auto* note = project->findNoteById(entry.id))
@@ -190,10 +198,11 @@ private:
                             note->markDirty();
                             note->markSynthDirty();
                             expandNote(*note);
+                            matched = true;
                             anyApplied = true;
                         }
                     }
-                    if (anyApplied)
+                    if (matched)
                     {
                         rebuildCurves = true;
                         needsResynth = true;
@@ -360,6 +369,7 @@ private:
     std::function<void(Project&, bool, bool)> onChanged;
     std::vector<StepRecord> steps;
     juce::String name;
+    juce::String regionKey;
 };
 
 struct QuantizeEntry
@@ -386,7 +396,8 @@ public:
                           float oldProjectCenterIn,
                           float newProjectCenterIn,
                           bool applyCenterIn,
-                          bool applyDriftIn)
+                          bool applyDriftIn,
+                          juce::String regionKeyIn)
         : hostAlive(std::move(hostAliveIn)),
           resolveProject(std::move(resolveProjectIn)),
           onChanged(std::move(onChangedIn)),
@@ -394,7 +405,8 @@ public:
           oldProjectCenter(oldProjectCenterIn),
           newProjectCenter(newProjectCenterIn),
           applyCenter(applyCenterIn),
-          applyDrift(applyDriftIn)
+          applyDrift(applyDriftIn),
+          regionKey(std::move(regionKeyIn))
     {
     }
 
@@ -403,6 +415,11 @@ public:
     void applyInitial() { apply(true, false); }
 
     juce::String getName() const override { return "IPC Quantize"; }
+    bool ownsProjectContext() const override { return true; }
+    bool belongsToContext(const juce::String& key) const override
+    {
+        return regionKey.isNotEmpty() && regionKey == key;
+    }
     bool requiresAudioResynthesis() const override { return false; }
 
 private:
@@ -463,6 +480,7 @@ private:
     float newProjectCenter = 0.0f;
     bool applyCenter = false;
     bool applyDrift = false;
+    juce::String regionKey;
 };
 
 bool parseIdArray(const juce::var& value, std::vector<juce::int64>& outIds, juce::String& error)
@@ -565,6 +583,7 @@ struct BatchSnapshot
 {
     std::vector<Note> notes;
     std::vector<float> f0;
+    std::vector<float> baseF0;
     std::vector<float> basePitch;
     std::vector<float> deltaPitch;
     std::pair<int, int> dirtyRange{-1, -1};
@@ -578,6 +597,7 @@ struct BatchSnapshot
         snap.notes = project.getNotes();
         const auto& audio = project.getAudioData();
         snap.f0 = audio.f0;
+        snap.baseF0 = audio.baseF0;
         snap.basePitch = audio.basePitch;
         snap.deltaPitch = audio.deltaPitch;
         snap.dirtyRange = project.getF0DirtyRange();
@@ -595,6 +615,7 @@ struct BatchSnapshot
         project.getNotes() = notes;
         auto& audio = project.getAudioData();
         audio.f0 = f0;
+        audio.baseF0 = baseF0;
         audio.basePitch = basePitch;
         audio.deltaPitch = deltaPitch;
         if (hasWaveform)
@@ -616,13 +637,13 @@ juce::var NoteEditEngine::buildStateJson(const IpcBridgeHost& host, const Projec
     if (project != nullptr)
     {
         keyRoot = project->getScaleRootNote();
-        scaleMode = project->getScaleMode();
-        if (scaleMode == ScaleMode::None)
-        {
-            const auto preferred = project->getPreferredScaleMode();
-            if (preferred != ScaleMode::None)
-                scaleMode = preferred;
-        }
+        const auto preferred = project->getPreferredScaleMode();
+        if (preferred != ScaleMode::None && preferred != ScaleMode::Chromatic)
+            scaleMode = preferred;
+        else if (project->getDetectedScaleMode() != ScaleMode::None)
+            scaleMode = project->getDetectedScaleMode();
+        else
+            scaleMode = project->getScaleMode();
     }
 
     double bpm = host.getBpm();
@@ -687,13 +708,18 @@ EngineResult NoteEditEngine::applyEditBatch(
     if (rootObj == nullptr)
         return {400, makeErrorJson("Request body must be a JSON object.")};
 
+    if (context.isInteractiveDragActive)
+        return {409, makeErrorJson("Cannot quantize notes while an interactive UI drag or modal preview is active.")};
+
     const auto& opsVar = rootObj->getProperty("ops");
     const auto* opsArr = opsVar.getArray();
     if (opsArr == nullptr || opsArr->isEmpty())
         return {400, makeErrorJson("Field 'ops' must be a non-empty array.")};
 
+    if (context.isInteractiveDragActive)
+        return {409, makeErrorJson("Cannot edit notes while an interactive UI drag or modal preview is active.")};
+
     bool hasGainOp = false;
-    bool hasStructuralOp = false;
     for (int i = 0; i < opsArr->size(); ++i)
     {
         if (auto* opObj = opsArr->getReference(i).getDynamicObject())
@@ -701,13 +727,8 @@ EngineResult NoteEditEngine::applyEditBatch(
             const auto t = opObj->getProperty("type").toString();
             if (t == "set_gain")
                 hasGainOp = true;
-            else if (t == "split_at" || t == "merge_ids")
-                hasStructuralOp = true;
         }
     }
-
-    if (hasStructuralOp && context.isInteractiveDragActive)
-        return {409, makeErrorJson("Cannot split or merge notes while an interactive UI drag is active.")};
 
     const BatchSnapshot snapshot = BatchSnapshot::capture(project, hasGainOp);
     auto rollback = [&]() {
@@ -1138,7 +1159,8 @@ EngineResult NoteEditEngine::applyEditBatch(
             context.resolveProject,
             context.onChanged,
             std::move(steps),
-            undoName);
+            undoName,
+            context.regionKey);
         undoManager->addAction(std::move(action));
     }
 
@@ -1162,6 +1184,9 @@ EngineResult NoteEditEngine::applyQuantize(
     auto* rootObj = requestJson.getDynamicObject();
     if (rootObj == nullptr)
         return {400, makeErrorJson("Request body must be a JSON object.")};
+
+    if (context.isInteractiveDragActive)
+        return {409, makeErrorJson("Cannot quantize notes while an interactive UI drag or modal preview is active.")};
 
     const bool hasCenter = rootObj->hasProperty("center_pct");
     const bool hasDrift = rootObj->hasProperty("drift_pct");
@@ -1299,7 +1324,8 @@ EngineResult NoteEditEngine::applyQuantize(
             oldProjectCenter,
             newProjectCenter,
             hasCenter,
-            hasDrift);
+            hasDrift,
+            context.regionKey);
         action->applyInitial();
         if (undoManager != nullptr)
             undoManager->addAction(std::move(action));

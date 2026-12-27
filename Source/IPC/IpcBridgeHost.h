@@ -31,6 +31,7 @@ public:
     virtual int getRegionCount() const = 0;
     virtual double getTimelineOffsetSeconds() const { return 0.0; }
     virtual bool isInteractiveDragActive() const { return false; }
+    virtual bool isActiveProjectHydratedForEditing() const { return true; }
     virtual juce::String getActiveRegionKey() const { return {}; }
 
     virtual Project* getActiveProject() = 0;

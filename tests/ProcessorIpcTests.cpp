@@ -22,7 +22,7 @@ Project makeSyntheticProject()
     Project project;
     project.setName("Headless Vocal");
     project.setProjectKey(7, ScaleMode::Major);
-    project.setScaleMode(ScaleMode::Major);
+    // Leave scaleMode at default ScaleMode::Chromatic UI grid toggle (M3 regression)
     project.setTimelineTempoBpm(120.0);
 
     const std::vector<float> midis = {67.20f, 69.00f, 71.00f};
@@ -121,6 +121,9 @@ int main()
 
                 auto stateRes = cli.Get("/state");
                 CHECK(stateRes != nullptr && stateRes->status == 200);
+                const auto stateParsed = parseJson(stateRes->body);
+                CHECK(stateParsed.getProperty("key", "").toString() == "G");
+                CHECK(stateParsed.getProperty("scale", "").toString() == "major");
 
                 auto notesRes = cli.Get("/notes");
                 CHECK(notesRes != nullptr && notesRes->status == 200);
@@ -182,6 +185,36 @@ int main()
         if (!err.empty())
             std::cerr << "ProcessorIpcTests HTTP error: " << err << "\n";
         CHECK(ok.load());
+
+        // H1: Unhydrated project shell (empty melSpectrogram) must reject edits with 409
+        // without wiping audioData.f0.
+        auto unhydrated = makeSyntheticProject();
+        unhydrated.getAudioData().melSpectrogram.clear();
+        const auto savedF0Size = unhydrated.getAudioData().f0.size();
+        CHECK(savedF0Size > 0);
+        processor.updateProjectStateFromEditor(unhydrated);
+
+        std::atomic<bool> unhydDone{false};
+        std::atomic<bool> unhydOk{false};
+        std::thread unhydThread([&]() {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(5, 0);
+            auto editRes = cli.Post(
+                "/notes/edit",
+                "{\"ops\":[{\"type\":\"move_pitch\",\"ids\":[1],\"value\":2.0}]}",
+                "application/json");
+            auto quantRes = cli.Post("/notes/quantize", "{\"center_pct\":100}", "application/json");
+            unhydOk.store(editRes != nullptr && editRes->status == 409 &&
+                          quantRes != nullptr && quantRes->status == 409);
+            unhydDone.store(true);
+        });
+        while (!unhydDone.load())
+            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+        unhydThread.join();
+        CHECK(unhydOk.load());
+        const auto* preserved = processor.projectForPersistentState();
+        CHECK(preserved != nullptr && preserved->getAudioData().f0.size() == savedF0Size);
 
         juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
     }

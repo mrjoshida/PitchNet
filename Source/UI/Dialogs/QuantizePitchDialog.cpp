@@ -76,6 +76,7 @@ public:
   }
 
   void cancel() { finish(false); }
+  bool isFinished() const noexcept { return finished; }
 
   void paint(juce::Graphics &g) override
   {
@@ -181,6 +182,13 @@ void dismissPopup()
 {
   if (auto *content = activePopup.getComponent())
     content->cancel();
+}
+
+bool isOpen()
+{
+  if (auto *content = activePopup.getComponent())
+    return !content->isFinished();
+  return false;
 }
 
 void showPopup(juce::Component *parent, juce::Rectangle<int> anchorBounds,
