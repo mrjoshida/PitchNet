@@ -1801,8 +1801,7 @@ void MultiRegionCaptureManager::clearAllRegions()
         contentRevision.fetch_add(1, std::memory_order_release);
     }
     std::lock_guard<std::mutex> pubLock(publishMutex);
-    if (snapshotEpoch.load(std::memory_order_acquire) == nextEpoch &&
-        publishedSnapshotEpoch <= nextEpoch)
+    if (publishedSnapshotEpoch <= nextEpoch)
     {
         publishedSnapshotEpoch = nextEpoch;
         if (currentSnapshot)
@@ -2052,8 +2051,7 @@ bool MultiRegionCaptureManager::deserializeRegions(juce::InputStream& in)
         }
         {
             std::lock_guard<std::mutex> pubLock(publishMutex);
-            if (snapshotEpoch.load(std::memory_order_acquire) == nextEpoch &&
-                publishedSnapshotEpoch <= nextEpoch)
+            if (publishedSnapshotEpoch <= nextEpoch)
             {
                 publishedSnapshotEpoch = nextEpoch;
                 if (currentSnapshot)

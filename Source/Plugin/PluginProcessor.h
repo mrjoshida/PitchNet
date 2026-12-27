@@ -466,6 +466,7 @@ private:
   };
   CaptureTakeLauncher captureTakeLauncher;
   CaptureTakeLauncher hostUiSyncUpdater;
+  CaptureTakeLauncher paramSyncUpdater;
 
   struct CaptureDrainTimer : juce::Timer {
     std::function<void()> callback;
@@ -736,6 +737,7 @@ private:
   };
   mutable juce::CriticalSection processorStateLock;
   std::atomic<std::uint64_t> stateRestoreGeneration{0};
+  std::atomic<std::uint64_t> pendingEmptyProjectClearGen{0};
   juce::CriticalSection captureControlLock;
   std::atomic<unsigned int> pendingFinalizeMask{0};
   mutable juce::CriticalSection captureQueueLock;

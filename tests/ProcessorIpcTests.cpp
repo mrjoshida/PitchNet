@@ -1646,6 +1646,77 @@ int main()
                 waitOnMessageThread([&]() { return offCheckDone.load(); }, 5000);
                 offCheckThread.join();
                 CHECK(offEmptyRegions == 0);
+
+                // Round 15 (M4):
+                // - POST /capture/regions 300s + 1 sample (14400001 @ 48 kHz) is rejected.
+                // - Duplicate PNMR trailer ignores the second trailer (retains only the first).
+                int overSpanStatus = 0;
+                std::atomic<bool> overSpanDone{false};
+                std::thread overSpanThread([&]() {
+                    httplib::Client cli("127.0.0.1", r12Port);
+                    cli.set_connection_timeout(5, 0);
+                    cli.set_read_timeout(5, 0);
+                    auto res = cli.Post("/capture/regions",
+                                        "{\"start_sample\":0,\"end_sample\":14400001}",
+                                        "application/json");
+                    overSpanStatus = res ? res->status : -1;
+                    overSpanDone.store(true);
+                });
+                waitOnMessageThread([&]() { return overSpanDone.load(); }, 5000);
+                overSpanThread.join();
+                CHECK(overSpanStatus == 400 || overSpanStatus == 409);
+
+                juce::MemoryBlock pnmr1, pnmr2;
+                {
+                    pitchnet::capture::MultiRegionCaptureManager m1;
+                    CHECK(m1.prepare(48000.0, 1, 64, 10));
+                    m1.armCapture();
+                    juce::AudioBuffer<float> b1(1, 64);
+                    b1.clear();
+                    m1.processCaptureBlock(b1, true, 0);
+                    m1.processCaptureBlock(b1, false);
+                    CHECK(m1.finalizeCapture());
+                    m1.drainCapturedChunks(nullptr);
+                    juce::MemoryOutputStream o1(pnmr1, false);
+                    CHECK(m1.serializeRegions(o1));
+
+                    pitchnet::capture::MultiRegionCaptureManager m2;
+                    CHECK(m2.prepare(48000.0, 1, 64, 10));
+                    m2.armCapture();
+                    m2.processCaptureBlock(b1, true, 1000);
+                    m2.processCaptureBlock(b1, true, 1064);
+                    m2.processCaptureBlock(b1, false);
+                    CHECK(m2.finalizeCapture());
+                    m2.drainCapturedChunks(nullptr);
+                    juce::MemoryOutputStream o2(pnmr2, false);
+                    CHECK(m2.serializeRegions(o2));
+                }
+                juce::MemoryBlock dupPnmrState;
+                {
+                    juce::MemoryOutputStream out(dupPnmrState, false);
+                    out.writeInt(static_cast<int>(0x504E5053u));
+                    out.writeInt(1);
+                    out.writeInt64(0);
+                    out.writeInt64(0);
+                    out.write(pnmr1.getData(), pnmr1.getSize());
+                    out.write(pnmr2.getData(), pnmr2.getSize());
+                }
+                r12Proc->setStateInformation(dupPnmrState.getData(),
+                                             static_cast<int>(dupPnmrState.getSize()));
+                int dupPnmrCount = -1;
+                std::atomic<bool> dupPnmrDone{false};
+                std::thread dupPnmrThread([&]() {
+                    httplib::Client cli("127.0.0.1", r12Port);
+                    cli.set_connection_timeout(5, 0);
+                    cli.set_read_timeout(5, 0);
+                    auto st = cli.Get("/state");
+                    if (st && st->status == 200)
+                        dupPnmrCount = static_cast<int>(parseJson(st->body).getProperty("region_count", -1));
+                    dupPnmrDone.store(true);
+                });
+                waitOnMessageThread([&]() { return dupPnmrDone.load(); }, 5000);
+                dupPnmrThread.join();
+                CHECK(dupPnmrCount == 1);
             }
             r12Proc.reset();
         }
