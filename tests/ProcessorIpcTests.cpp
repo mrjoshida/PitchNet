@@ -1180,13 +1180,21 @@ int main()
         postCapture(48000, 96000, status, mode);
         CHECK(status == 200 && mode == "reanalysis_triggered");
 
-        // 5. setStateInformation() while armed MUST disarm active capture before restoring.
+        // 5. Rejected startCaptureRange preserves valid state; setStateInformation() while armed disarms capture;
+        //    upshifting 44.1kHz -> 48kHz with MAX_CAPTURE_SECONDS keeps capture armed (M4 + M6 + L10).
+        CHECK(!proc->startCaptureRange(-1, 100));
         juce::MemoryBlock savedState;
         proc->getStateInformation(savedState);
         CHECK(proc->startCaptureRange(100000, 120000));
         CHECK(proc->isCaptureArmed());
         proc->setStateInformation(savedState.getData(), static_cast<int>(savedState.getSize()));
         CHECK(!proc->isCaptureArmed());
+
+        proc->prepareToPlay(44100.0, 512);
+        CHECK(proc->startCaptureRange(0, static_cast<std::int64_t>(44100) * 300));
+        proc->prepareToPlay(48000.0, 512);
+        CHECK(proc->isCaptureArmed());
+        proc->stopCapture();
         proc.reset();
 
         // 6. Existing-project fallback at 48 kHz must NOT double-scale start_sample (H1 regression).

@@ -605,6 +605,38 @@ void maxTotalCapturedSamplesBudgetRejection()
     CHECK(mgr.getTotalCapturedSamples() == 8000);
 }
 
+void currentAndDirtyChecksAndExtremeSampleGuards()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(48000.0, 2, 64, 60, 1.0);
+    CHECK(mgr.ingestRegionAudio(1000, makeConstantBlock(2, 500, 0.25f), 48000.0, true));
+    const auto gen1 = mgr.getRegionSnapshots()[0].generation;
+    CHECK(mgr.isRegionCurrentAndDirty(1000, gen1));
+    CHECK(!mgr.isRegionCurrentAndDirty(1000, gen1 + 1));
+
+    // >32 channels rejected by setRegionProcessedAudio.
+    CHECK(!mgr.setRegionProcessedAudio(1000, makeConstantBlock(33, 500, 0.5f), 48000.0));
+
+    // Overlapping punch-in shifting key to 500 supersedes old (1000, gen1) entry.
+    CHECK(mgr.ingestRegionAudio(500, makeConstantBlock(2, 800, -0.25f), 48000.0, true));
+    CHECK(!mgr.isRegionCurrentAndDirty(1000, gen1));
+    const auto gen2 = mgr.getRegionSnapshots()[0].generation;
+    CHECK(mgr.isRegionCurrentAndDirty(500, gen2));
+    CHECK(mgr.markRegionClean(500, gen2));
+    CHECK(!mgr.isRegionCurrentAndDirty(500, gen2));
+
+    // Pathological INT64_MAX host sample positions do not overflow or crash.
+    mgr.armCapture();
+    auto blk = makeConstantBlock(2, 64, 0.1f);
+    mgr.processCaptureBlock(blk, true, std::numeric_limits<std::int64_t>::max() - 10);
+    mgr.publishPlaybackSnapshot(48000.0);
+    juce::AudioBuffer<float> out(2, 64);
+    juce::AudioPlayHead::PositionInfo pos;
+    pos.setIsPlaying(true);
+    pos.setTimeInSamples(std::numeric_limits<std::int64_t>::max() - 10);
+    CHECK(!mgr.processPlaybackBlock(blk, out, &pos));
+}
+
 } // namespace
 
 int main()
@@ -627,6 +659,7 @@ int main()
     aliasedPlaybackAndOverMaxChannelsRejected();
     syncProcessedAudioToleratesOneSampleRoundingMismatch();
     maxTotalCapturedSamplesBudgetRejection();
+    currentAndDirtyChecksAndExtremeSampleGuards();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

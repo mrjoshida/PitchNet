@@ -148,7 +148,9 @@ public:
       std::uint64_t pendingTakeId = 0,
       std::optional<AnalysisModeState> mode = std::nullopt,
       std::optional<pitchnet::capture::DirtyRegionWorkItem> dirtyRegionItem =
-          std::nullopt);
+          std::nullopt,
+      bool replaceWholeProject = false,
+      std::uint64_t reanalyzeBatchId = 0);
   // Non-ARA capture: the user's choice of mode analyses the takes already
   // recorded again (their edits are discarded); whether any has edits.
   void reanalyzeCapturedTimeline(const AnalysisModeState &next);
@@ -373,7 +375,10 @@ public:
   void stopCapture();
   void setCaptureDrainTimerRunning(bool shouldRun);
   bool hasQueuedDirtyRegions() const;
-  void enqueueDirtyCaptureRegions(double minSecondsToKeep);
+  void enqueueDirtyCaptureRegions(
+      double minSecondsToKeep,
+      std::optional<AnalysisModeState> modeOverride = std::nullopt,
+      bool replaceFirstRegion = false);
   void pumpDirtyCaptureRegionQueue();
   void syncMultiRegionProcessedAudio(const Project &project);
   bool isCapturing() const {
@@ -710,14 +715,19 @@ private:
           std::make_shared<pitchnet::capture::MultiRegionCaptureManager>();
   juce::AudioBuffer<float> capturePlaybackScratch;
   juce::AudioBuffer<float> dryMixScratch;
-  std::atomic<bool> captureFinalizedPending{false};
-  std::atomic<bool> captureFinalizedWasTargeted{false};
+  struct QueuedDirtyRegion {
+    pitchnet::capture::DirtyRegionWorkItem item;
+    std::optional<AnalysisModeState> modeOverride;
+    bool replaceWholeProject = false;
+    std::uint64_t reanalyzeBatchId = 0;
+  };
+  juce::CriticalSection captureControlLock;
+  std::atomic<unsigned int> pendingFinalizeMask{0};
   mutable juce::CriticalSection captureQueueLock;
-  std::deque<pitchnet::capture::DirtyRegionWorkItem> dirtyRegionQueue;
+  std::deque<QueuedDirtyRegion> dirtyRegionQueue;
+  std::uint64_t nextReanalyzeBatchId = 1;
   bool dirtyRegionAnalysisActive = false;
   std::atomic<std::uint64_t> captureAnalysisJobId{0};
-  std::optional<AnalysisModeState> pendingReanalyzeMode;
-  bool pendingReanalyzeReplaceProject = false;
   std::uint64_t lastReportedDroppedBlocks = 0;
   // Audio-thread-only change detectors for CAPTURE_DIAG (issue #19).
   int captureDiagLastSignature = -1;

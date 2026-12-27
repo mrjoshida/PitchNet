@@ -133,7 +133,10 @@ public:
                              std::optional<std::int64_t> hostSamplePosition = std::nullopt) noexcept;
     std::uint64_t getFinalizeRequestGeneration() const noexcept;
     bool shouldFinalize() const noexcept;
-    bool consumeDrainNotification() noexcept { return drainNotified.exchange(false, std::memory_order_acq_rel); }
+    bool consumeDrainNotification() noexcept
+    {
+        return runtimeControl->drainNotified.exchange(false, std::memory_order_acq_rel);
+    }
     bool finalizeCapture(bool* outWasTargetedRange = nullptr,
                          std::uint64_t expectedGeneration = 0) noexcept;
     bool wasLastArmTargetedRange() const noexcept { return lastArmWasTargetedRange.load(std::memory_order_acquire); }
@@ -155,6 +158,7 @@ public:
                            bool markDirty = true);
     std::vector<DirtyRegionWorkItem> getDirtyRegions(double minSecondsToKeep = 0.0);
     bool markRegionClean(std::int64_t startSample, std::uint64_t expectedGeneration);
+    bool isRegionCurrentAndDirty(std::int64_t startSample, std::uint64_t expectedGeneration) const;
     int markRangeDirty(std::int64_t startSample, std::int64_t endSample);
     bool hasRegionIntersecting(std::int64_t startSample, std::int64_t endSample) const;
     bool setRegionProcessedAudio(std::int64_t startSample,
@@ -175,9 +179,12 @@ public:
     double getSampleRate() const noexcept { return captureSampleRateAtomic.load(std::memory_order_acquire); }
     CaptureState getState() const noexcept
     {
-        return controlState(captureControl.load(std::memory_order_acquire));
+        return controlState(runtimeControl->captureControl.load(std::memory_order_acquire));
     }
-    std::uint64_t getDroppedBlockCount() const noexcept { return droppedBlocks.load(std::memory_order_relaxed); }
+    std::uint64_t getDroppedBlockCount() const noexcept
+    {
+        return runtimeControl->droppedBlocks.load(std::memory_order_relaxed);
+    }
     std::int64_t getTotalCapturedSamples() const;
     std::int64_t getTotalCapturedSamplesAtomic() const noexcept
     {
@@ -205,12 +212,34 @@ private:
         std::uint64_t generation = 0;
     };
 
+    static constexpr int kDescRingCapacity = 4096;
+    static constexpr double kMaxTimelineHours = 24.0;
+
     struct AudioRuntimeControl
     {
         std::atomic<int> playbackInFlight{0};
         std::atomic<int> captureInFlight{0};
         std::int64_t playbackReadPosition = 0;
         bool playbackReadPositionValid = false;
+
+        // Capture-side audio-thread state kept in heap control block so
+        // destructor timeout cannot UAF a stalled processCaptureBlock().
+        std::atomic<std::uint64_t> captureControl{makeControl(1, CaptureState::Idle, false)};
+        std::atomic<std::uint64_t> finalizeRequestGeneration{0};
+        std::atomic<bool> drainNotified{false};
+        std::atomic<bool> targetRangeActive{false};
+        std::atomic<std::int64_t> targetStartSample{0};
+        std::atomic<std::int64_t> targetEndSample{0};
+        std::atomic<std::uint64_t> droppedBlocks{0};
+
+        std::optional<std::int64_t> audioExpectedHostPos;
+        std::int64_t audioFallbackCursor = 0;
+        std::uint64_t audioObservedGeneration = 0;
+
+        juce::AbstractFifo sampleFifo{1};
+        juce::AudioBuffer<float> sampleRing;
+        juce::AbstractFifo descFifo{1};
+        std::vector<ChunkDesc> descRing;
     };
 
     // Bits 0..1: CaptureState, Bit 2: targetedRange, Bits 3..63: monotonic generation (>= 1).
@@ -250,34 +279,14 @@ private:
                                 std::uint64_t gen) noexcept;
     void drainFifoLocked(std::vector<DrainedChunk>* outChunks, bool discardAll, std::uint64_t expectedGen);
 
-    static constexpr int kDescRingCapacity = 4096;
-    static constexpr double kMaxTimelineHours = 24.0;
-
-    std::atomic<std::uint64_t> captureControl{makeControl(1, CaptureState::Idle, false)};
-    std::atomic<std::uint64_t> finalizeRequestGeneration{0};
-    std::atomic<bool> drainNotified{false};
-    std::atomic<bool> targetRangeActive{false};
     std::atomic<bool> lastArmWasTargetedRange{false};
-    std::atomic<std::int64_t> targetStartSample{0};
-    std::atomic<std::int64_t> targetEndSample{0};
     std::atomic<double> captureSampleRateAtomic{44100.0};
     std::atomic<int> maxCaptureSecondsConfig{kDefaultMaxCaptureSeconds};
     std::atomic<std::int64_t> maxTotalCapturedSamples{static_cast<std::int64_t>(44100) * kDefaultMaxCaptureSeconds};
     std::atomic<std::uint64_t> contentRevision{0};
-    std::atomic<std::uint64_t> droppedBlocks{0};
     std::atomic<size_t> atomicRegionCount{0};
     std::atomic<std::int64_t> atomicTotalCapturedSamples{0};
 
-    // Audio-thread-only tracking cursors.
-    std::optional<std::int64_t> audioExpectedHostPos;
-    std::int64_t audioFallbackCursor = 0;
-    std::uint64_t audioObservedGeneration = 0;
-
-    // Lock-free SPSC rings allocated exclusively in prepare().
-    juce::AbstractFifo sampleFifo{1};
-    juce::AudioBuffer<float> sampleRing;
-    juce::AbstractFifo descFifo{1};
-    std::vector<ChunkDesc> descRing;
     int preparedChannels = 0;
     double captureSampleRate = 44100.0;
     bool prepared = false;

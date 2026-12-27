@@ -614,7 +614,10 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
 #endif
 
     const double hostSrRaw = processor.getHostSampleRate();
-    const double hostRate = (std::isfinite(hostSrRaw) && hostSrRaw > 0.0) ? hostSrRaw : 44100.0;
+    const double hostRate =
+        (std::isfinite(hostSrRaw) && hostSrRaw >= 8000.0 && hostSrRaw <= 384000.0)
+            ? hostSrRaw
+            : 44100.0;
     const auto maxTimelineHost = static_cast<juce::int64>(
         std::llround(hostRate * 3600.0 * 24.0));
     if (endSample > maxTimelineHost)
