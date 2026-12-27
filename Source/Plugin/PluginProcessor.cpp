@@ -1566,17 +1566,29 @@ void PitchNetAudioProcessor::enqueueDirtyCaptureRegions(
         if (inheritedReplace) {
           dirtyRegionQueue.push_front(QueuedDirtyRegion{
               std::move(item), inheritedMode, true, inheritedBatchId});
+        } else if (inheritedBatchId != 0) {
+          auto insertPos = std::find_if(
+              dirtyRegionQueue.begin(), dirtyRegionQueue.end(),
+              [](const QueuedDirtyRegion &q) { return q.reanalyzeBatchId == 0; });
+          dirtyRegionQueue.insert(
+              insertPos, QueuedDirtyRegion{std::move(item), inheritedMode, false,
+                                           inheritedBatchId});
         } else {
           dirtyRegionQueue.push_back(QueuedDirtyRegion{
-              std::move(item), inheritedMode, false, inheritedBatchId});
+              std::move(item), inheritedMode, false, 0});
         }
       }
       for (const auto batchId : staleReplaceBatches) {
-        for (auto &q : dirtyRegionQueue) {
-          if (q.reanalyzeBatchId == batchId) {
-            q.replaceWholeProject = true;
-            break;
-          }
+        auto it = std::find_if(
+            dirtyRegionQueue.begin(), dirtyRegionQueue.end(),
+            [batchId](const QueuedDirtyRegion &q) {
+              return q.reanalyzeBatchId == batchId;
+            });
+        if (it != dirtyRegionQueue.end()) {
+          auto promoted = std::move(*it);
+          dirtyRegionQueue.erase(it);
+          promoted.replaceWholeProject = true;
+          dirtyRegionQueue.push_front(std::move(promoted));
         }
       }
     }
@@ -2132,8 +2144,8 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
     }
   }
 
-  captureOptions.onCancelled = [gate = lifetimeGate, jobId, shouldReplace,
-                                  reanalyzeBatchId]() {
+  captureOptions.onCancelled = [gate = lifetimeGate, previousCapturedProject,
+                                  jobId, shouldReplace, reanalyzeBatchId]() {
     if (!gate || !gate->alive.load(std::memory_order_acquire))
       return;
     std::lock_guard<std::mutex> execLock(gate->execMutex);
@@ -2150,9 +2162,23 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
             self->dirtyRegionQueue.front().reanalyzeBatchId == reanalyzeBatchId) {
           self->dirtyRegionQueue.front().replaceWholeProject = true;
         }
+        if (!self->araAnalysisProjectSnapshot && previousCapturedProject) {
+          self->araAnalysisProjectSnapshot =
+              std::make_unique<Project>(*previousCapturedProject);
+          self->updateHeadlessAudioSnapshot(
+              self->araAnalysisProjectSnapshot.get());
+          self->invalidateAraAnalysisProjectJson();
+          self->araAnalysisReady = true;
+        }
       }
     }
+    if (!self->mainComponent && self->araAnalysisProjectSnapshot)
+      self->bindRealtimeProcessorHeadless();
     self->pumpDirtyCaptureRegionQueue();
+    if (self->mainComponent && !self->hasQueuedDirtyRegions() &&
+        !self->araAnalysisLoading) {
+      self->mainComponent->hideAnalysisProgress();
+    }
   };
 
   juce::Component::SafePointer<juce::Component> safeMainForProgress(
@@ -2197,7 +2223,21 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
               self->dirtyRegionQueue.front().replaceWholeProject = true;
             }
           }
+          if (!self->araAnalysisProjectSnapshot && previousCapturedProject) {
+            self->araAnalysisProjectSnapshot =
+                std::make_unique<Project>(*previousCapturedProject);
+            self->updateHeadlessAudioSnapshot(
+                self->araAnalysisProjectSnapshot.get());
+            self->invalidateAraAnalysisProjectJson();
+            self->araAnalysisReady = true;
+            if (!self->mainComponent)
+              self->bindRealtimeProcessorHeadless();
+          }
           self->pumpDirtyCaptureRegionQueue();
+          if (self->mainComponent && !self->hasQueuedDirtyRegions() &&
+              !self->araAnalysisLoading) {
+            self->mainComponent->hideAnalysisProgress();
+          }
         };
 
         if (!self->araAnalysisController) {

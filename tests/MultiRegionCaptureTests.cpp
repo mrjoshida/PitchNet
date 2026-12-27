@@ -639,6 +639,19 @@ void currentAndDirtyChecksAndExtremeSampleGuards()
     pos.setTimeInSamples(-100);
     CHECK(!mgr.processPlaybackBlock(blk, out, &pos));
 
+    // Single non-oversized block crossing negative pre-roll into sample 0 renders dry then wet (M5).
+    CHECK(mgr.prepare(48000.0, 2, 512, 60, 1.0));
+    CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(2, 1024, 0.7f), 48000.0, false));
+    mgr.publishPlaybackSnapshot(48000.0);
+    juce::AudioBuffer<float> dryPre = makeConstantBlock(2, 512, 0.1f);
+    juce::AudioBuffer<float> outPre(2, 512);
+    juce::AudioPlayHead::PositionInfo prePos;
+    prePos.setIsPlaying(true);
+    prePos.setTimeInSamples(-256);
+    CHECK(mgr.processPlaybackBlock(dryPre, outPre, &prePos));
+    CHECK(std::abs(outPre.getSample(0, 100) - 0.1f) < 1e-5f);
+    CHECK(std::abs(outPre.getSample(0, 400) - 0.7f) < 1e-4f);
+
     // Invalid prepare() returns false without clearing existing regions or snapshot.
     mgr.clearAllRegions();
     CHECK(mgr.prepare(48000.0, 2, 64, 60, 1.0));

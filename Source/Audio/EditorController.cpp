@@ -724,6 +724,9 @@ void EditorController::setHostAudioAsync(
     const LoadCompleteCallback &onComplete,
     HostAnalysisOptions options)
 {
+  // Advance jobId before flagging loading/cancel so any exiting superseded
+  // worker sees hostAnalysisJobId != jobId and cannot clear isLoadingAudio.
+  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
   isLoadingAudio = true;
   cancelLoadingFlag.store(true);
   if (loaderThread.joinable())
@@ -737,8 +740,6 @@ void EditorController::setHostAudioAsync(
         t.join(); });
   }
   cancelLoadingFlag.store(false);
-
-  const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
 
   loaderThread = std::thread([this, buffer, sampleRate, onProgress, onComplete, jobId,
                               options = std::move(options)]() mutable

@@ -363,6 +363,7 @@ bool MultiRegionCaptureManager::prepare(double sampleRate,
                 resampledMap[next.startSample] = std::move(next);
             }
             regions = std::move(resampledMap);
+            snapshotEpoch.fetch_add(1, std::memory_order_acq_rel);
             contentRevision.fetch_add(1, std::memory_order_release);
         }
 
@@ -449,6 +450,9 @@ bool MultiRegionCaptureManager::armCaptureRange(std::int64_t startSample, std::i
 std::optional<std::pair<std::int64_t, std::int64_t>>
 MultiRegionCaptureManager::getArmedTargetRange() const noexcept
 {
+    const auto st = controlState(runtimeControl->captureControl.load(std::memory_order_acquire));
+    if (st != CaptureState::WaitingForAudio && st != CaptureState::Capturing)
+        return std::nullopt;
     if (!runtimeControl->targetRangeActive.load(std::memory_order_acquire))
         return std::nullopt;
     const auto s = runtimeControl->targetStartSample.load(std::memory_order_acquire);
@@ -752,16 +756,27 @@ bool MultiRegionCaptureManager::processPlaybackBlock(
             posSamples = hostPos;
         else
             posSamples = runtimeControl->playbackReadPosition;
-        if (posSamples < 0 || posSamples > std::numeric_limits<std::int64_t>::max() - numSamples)
+        if (posSamples > std::numeric_limits<std::int64_t>::max() - numSamples)
+        {
+            runtimeControl->playbackReadPositionValid = false;
             return false;
+        }
         runtimeControl->playbackReadPosition = posSamples + numSamples;
         runtimeControl->playbackReadPositionValid = true;
     }
 
-    if (posSamples < 0 || posSamples > std::numeric_limits<std::int64_t>::max() - numSamples)
+    if (posSamples > std::numeric_limits<std::int64_t>::max() - numSamples)
+    {
+        runtimeControl->playbackReadPositionValid = false;
         return false;
+    }
     const std::int64_t blockStart = posSamples;
     const std::int64_t blockEnd = posSamples + numSamples;
+    if (blockEnd <= 0)
+    {
+        runtimeControl->playbackReadPositionValid = false;
+        return false;
+    }
 
     // Locate first slice whose endSample > blockStart.
     auto it = std::lower_bound(
@@ -1028,6 +1043,7 @@ bool MultiRegionCaptureManager::ingestSamplesLocked(std::int64_t hostStartSample
                 existing.dirty = true;
             existing.generation = ++nextRegionGeneration;
             updateAtomicMetricsLocked();
+            snapshotEpoch.fetch_add(1, std::memory_order_acq_rel);
             contentRevision.fetch_add(1, std::memory_order_release);
             return true;
         }
@@ -1047,6 +1063,7 @@ bool MultiRegionCaptureManager::ingestSamplesLocked(std::int64_t hostStartSample
         region.generation = ++nextRegionGeneration;
         regions[newStart] = std::move(region);
         updateAtomicMetricsLocked();
+        snapshotEpoch.fetch_add(1, std::memory_order_acq_rel);
         contentRevision.fetch_add(1, std::memory_order_release);
         return true;
     }
@@ -1134,6 +1151,7 @@ bool MultiRegionCaptureManager::ingestSamplesLocked(std::int64_t hostStartSample
     merged.generation = ++nextRegionGeneration;
     regions[mergedStart] = std::move(merged);
     updateAtomicMetricsLocked();
+    snapshotEpoch.fetch_add(1, std::memory_order_acq_rel);
     contentRevision.fetch_add(1, std::memory_order_release);
     return true;
 }
@@ -1266,6 +1284,7 @@ bool MultiRegionCaptureManager::setRegionProcessedAudio(std::int64_t startSample
         r.processedAudio = AudioResampler::resample(
             processed, processedRate, r.sampleRate, static_cast<int>(r.validSamples));
     }
+    snapshotEpoch.fetch_add(1, std::memory_order_acq_rel);
     contentRevision.fetch_add(1, std::memory_order_release);
     return true;
 }
@@ -1311,7 +1330,10 @@ void MultiRegionCaptureManager::syncProcessedAudioFromProject(const Project& pro
         anyUpdated = true;
     }
     if (anyUpdated)
+    {
+        snapshotEpoch.fetch_add(1, std::memory_order_acq_rel);
         contentRevision.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void MultiRegionCaptureManager::publishPlaybackSnapshot(double hostSampleRate)
@@ -1495,6 +1517,8 @@ bool MultiRegionCaptureManager::serializeRegions(juce::OutputStream& out) const
         if (rawCh < 1 || rawCh > kMaxChannels)
             return false;
         const int numSamples = static_cast<int>(r.validSamples);
+        if (r.rawAudio.getNumSamples() < numSamples)
+            return false;
         const bool hasProc = r.hasProcessedAudio() &&
                              r.processedAudio.getNumSamples() >= numSamples;
         const int procCh = hasProc ? r.processedAudio.getNumChannels() : 0;

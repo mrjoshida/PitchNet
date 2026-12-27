@@ -1218,7 +1218,8 @@ int main()
         }
         proc.reset();
 
-        // 6. Existing-project fallback at 48 kHz must NOT double-scale start_sample (H1 regression).
+        // 6. Existing non-ARA project fallback at 48 kHz keeps full project playback intact
+        //    (does NOT populate sparse multiRegionCapture and silence outside the slice; H1).
         {
             auto fbProc = std::make_unique<PitchNetAudioProcessor>();
             MockPlayHead fbPlayHead;
@@ -1238,7 +1239,8 @@ int main()
                     .getProperty("port", 0));
             CHECK(fbPort > 0);
             int fbStatus = 0;
-            juce::int64 fbStart = -1;
+            juce::String fbMode;
+            int fbCaptureRegions = -1;
             std::atomic<bool> fbDone{false};
             std::thread fbThread([&]() {
                 httplib::Client cli("127.0.0.1", fbPort);
@@ -1248,21 +1250,23 @@ int main()
                                   "{\"start_sample\":48000,\"end_sample\":64000}",
                                   "application/json");
                 fbStatus = r ? r->status : -1;
+                if (r && r->status == 200)
+                    fbMode = parseJson(r->body).getProperty("mode", "").toString();
                 auto st = cli.Get("/state");
                 if (st && st->status == 200)
                 {
                     const auto j = parseJson(st->body);
                     const auto crVar = j.getProperty("capture_regions", juce::var());
                     const auto* arr = crVar.getArray();
-                    if (arr != nullptr && arr->size() >= 1)
-                        fbStart = static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1));
+                    fbCaptureRegions = arr != nullptr ? arr->size() : 0;
                 }
                 fbDone.store(true);
             });
             waitOnMessageThread([&]() { return fbDone.load(); }, 10000);
             fbThread.join();
             CHECK(fbStatus == 200);
-            CHECK(std::abs(fbStart - 48000) <= 2); // NOT 52245 (double-scaled)
+            CHECK(fbMode == "reanalysis_triggered");
+            CHECK(fbCaptureRegions == 0);
         }
 
         auto reloaded = std::make_unique<PitchNetAudioProcessor>();

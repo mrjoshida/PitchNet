@@ -1,5 +1,6 @@
 #include "ProcessorIpcBridge.h"
 
+#include "../Audio/EditorController.h"
 #include "../Plugin/PluginProcessor.h"
 #if JucePlugin_Enable_ARA
 #include "../Plugin/ARADocumentController.h"
@@ -678,19 +679,23 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
             const int localStart = static_cast<int>(std::llround(localStartD));
             const int localEnd = static_cast<int>(std::llround(localEndD));
 
-            if (localEnd > localStart && processor.multiRegionCapture)
+            if (localEnd > localStart)
             {
+                if (processor.araAnalysisController && processor.araAnalysisController->isLoading())
+                    return {false, {}, "Analysis is already in progress."};
+
                 const int sliceSamples = localEnd - localStart;
                 juce::AudioBuffer<float> slice(recorded.getNumChannels(), sliceSamples);
                 for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
                     slice.copyFrom(ch, 0, recorded, ch, localStart, sliceSamples);
 
-                // Pass localStart directly in `rate` so ingestRegionAudio scales exactly once to captureRate.
-                if (!processor.multiRegionCapture->ingestRegionAudio(
-                        static_cast<std::int64_t>(localStart), slice, static_cast<double>(rate), true))
-                    return {false, {}, "Failed to ingest project audio slice for re-analysis."};
-                processor.enqueueDirtyCaptureRegions(0.0);
-                processor.pumpDirtyCaptureRegionQueue();
+                // Re-analyze the sub-range directly into the legacy project without
+                // populating multiRegionCapture (which would switch playback sparse
+                // and silence samples outside the sub-range).
+                const double localStartSec =
+                    static_cast<double>(localStart) / static_cast<double>(rate);
+                processor.requestCapturedAudioAnalysis(slice, static_cast<double>(rate),
+                                                       localStartSec);
                 return {true, "reanalysis_triggered", {}};
             }
         }
