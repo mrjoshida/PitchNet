@@ -5009,8 +5009,23 @@ void PianoRollComponent::noteListChanged()
     hoveredNoteId = 0;
   if (splitHandler_)
     splitHandler_->cancel();
+  if (timingHandler_)
+    timingHandler_->cancel();
+  endMacroCurvePreview();
   updatePitchToolHandlesFromSelection();
   updatePreviewButtonBounds();
+}
+
+bool PianoRollComponent::isInteractiveDragActive() const
+{
+  return trackGestureActive || trackBoxSelecting || breathDragging ||
+         !inactiveMacroPreviews.empty() ||
+         (pitchEditor && (pitchEditor->isDraggingNote() || pitchEditor->isDraggingMultiNotes())) ||
+         (selectHandler_ && selectHandler_->isActive()) ||
+         (timingHandler_ && timingHandler_->isActive()) ||
+         (pitchDrawingHandler_ && pitchDrawingHandler_->isActive()) ||
+         (splitHandler_ && splitHandler_->isActive()) ||
+         (pitchToolController && pitchToolController->isDragging());
 }
 
 void PianoRollComponent::updateScrollBars()

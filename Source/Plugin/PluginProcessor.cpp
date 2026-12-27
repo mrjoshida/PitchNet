@@ -17,6 +17,7 @@
 #include "ARADocumentController.h"
 #include "AraDiagnostics.h"
 #include "CaptureDiagnostics.h"
+#include "../IPC/ProcessorIpcBridge.h"
 #include "PitchNetAudioModification.h"
 #include "PluginEditor.h"
 #include <cmath>
@@ -306,7 +307,13 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
   formantShiftParamValue = apvts.getRawParameterValue(PARAM_FORMANT_SHIFT);
   araAnalysisController = makeAnalysisController();
   undoManager = std::make_unique<PitchUndoManager>(100);
+#if JucePlugin_Enable_ARA
+  araRegistration = std::make_shared<AraProcessorRegistration>();
+  araRegistration->processor = this;
+#endif
   captureTakeLauncher.callback = [this] { handleCaptureTakeLauncher(); };
+  ipcBridge = std::make_unique<pitchnet::ipc::ProcessorIpcBridge>(*this);
+  ipcBridge->start();
   CAPTURE_DIAG("processor created this=" + CAPTURE_DIAG_ID(this) + " host=" +
                juce::PluginHostType().getHostDescription() + " wrapper=" +
                juce::AudioProcessor::getWrapperTypeDescription(wrapperType));
@@ -321,6 +328,18 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
 
 const juce::String PitchNetAudioProcessor::getName() const {
   return JucePlugin_Name;
+}
+
+void PitchNetAudioProcessor::updateTrackProperties(
+    const TrackProperties &properties) {
+  if (properties.name.has_value()) {
+    {
+      const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+      hostTrackName = *properties.name;
+    }
+    if (ipcBridge)
+      ipcBridge->refreshDescriptorAsync();
+  }
 }
 
 bool PitchNetAudioProcessor::acceptsMidi() const {
@@ -374,8 +393,10 @@ void PitchNetAudioProcessor::prepareToPlay(double sampleRate,
   adoptFinalizedCaptureTake();
   finalizeCaptureForHostStop();
 
-  hostSampleRate = sampleRate;
+  hostSampleRate.store(sampleRate, std::memory_order_relaxed);
   realtimeProcessor.prepareToPlay(sampleRate, samplesPerBlock);
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 
   // Report zero latency — PitchNet uses pre-computed audio buffers,
   // so output at time T corresponds to input at time T (no analysis delay).
@@ -416,10 +437,10 @@ void PitchNetAudioProcessor::prepareToPlay(double sampleRate,
 #if JucePlugin_Enable_ARA
   // ARA playback renderers were already handled by ensureHeadlessAraBinding()
   // above; this branch is for an ordinary/non-ARA instance of the same binary.
-  if (!isPlaybackRenderer() && !mainComponent && araAnalysisProjectSnapshot)
+  if (!isPlaybackRenderer() && !hasEditorOpenAtomic())
     bindRealtimeProcessorHeadless();
 #else
-  if (!mainComponent && araAnalysisProjectSnapshot)
+  if (!hasEditorOpenAtomic())
     bindRealtimeProcessorHeadless();
 #endif
 
@@ -621,7 +642,7 @@ void PitchNetAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
 #endif
   if (bypassed) {
     // Transport sync still needs to run even when bypassed
-    transportController.processBlock(getPlayHead(), hostSampleRate);
+    transportController.processBlock(getPlayHead(), getHostSampleRate());
     return; // Input buffer passes through unchanged
   }
 
@@ -630,7 +651,7 @@ void PitchNetAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   // Do not call isARAModeActive() here; it queries the editor and must only run
   // on the message thread.
   {
-    transportController.processBlock(getPlayHead(), hostSampleRate);
+    transportController.processBlock(getPlayHead(), getHostSampleRate());
     didProcessHostSync = true;
     checkParameterChanges();
 
@@ -651,7 +672,7 @@ void PitchNetAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
   // Process transport control requests and update sync state. ARA reaches this
   // point only when the ARA path did not handle the block.
   if (!didProcessHostSync)
-    transportController.processBlock(getPlayHead(), hostSampleRate);
+    transportController.processBlock(getPlayHead(), getHostSampleRate());
 
   // Check for parameter automation changes (pitch offset, formant shift)
   checkParameterChanges();
@@ -702,7 +723,7 @@ void PitchNetAudioProcessor::processBlockBypassed(
 #endif
 
   // Transport sync still runs when bypassed so cursor stays in sync
-  transportController.processBlock(getPlayHead(), hostSampleRate);
+  transportController.processBlock(getPlayHead(), getHostSampleRate());
 
   // Input passes through unchanged (buffer already contains input)
 }
@@ -743,9 +764,9 @@ void PitchNetAudioProcessor::processNonARAMode(
                    juce::String(captureController->getCapturedSampleCount()));
     }
     if (diagState == NonAraCaptureController::State::Capturing &&
-        hostSampleRate > 0.0) {
+        getHostSampleRate() > 0.0) {
       const int bucket = static_cast<int>(
-          captureController->getCapturedSampleCount() / hostSampleRate / 10.0);
+          captureController->getCapturedSampleCount() / getHostSampleRate() / 10.0);
       if (bucket != captureDiagLastSecondsBucket) {
         captureDiagLastSecondsBucket = bucket;
         CAPTURE_DIAG("capturing: " + juce::String(bucket * 10) +
@@ -764,7 +785,7 @@ void PitchNetAudioProcessor::processNonARAMode(
       // Only sync cursor after capture is complete and analyzed
       double timeInSeconds = 0.0;
       if (auto samples = posInfo.getTimeInSamples())
-        timeInSeconds = static_cast<double>(*samples) / hostSampleRate;
+        timeInSeconds = static_cast<double>(*samples) / getHostSampleRate();
       else if (auto time = posInfo.getTimeInSeconds())
         timeInSeconds = *time;
 
@@ -807,7 +828,7 @@ void PitchNetAudioProcessor::processNonARAMode(
 
     if (captureController->shouldFinalize()) {
       NonAraCaptureController::FinalizeResult result;
-      if (captureController->finalizeCapture(hostSampleRate, result))
+      if (captureController->finalizeCapture(getHostSampleRate(), result))
         dispatchFinalizedCapture(result);
     }
 
@@ -854,7 +875,7 @@ void PitchNetAudioProcessor::processNonARAMode(
   if (stateBeforeCapture == NonAraCaptureController::State::WaitingForAudio) {
     if (auto samples = posInfo.getTimeInSamples())
       captureTimelineOffsetSeconds =
-          std::max(0.0, static_cast<double>(*samples) / hostSampleRate);
+          std::max(0.0, static_cast<double>(*samples) / getHostSampleRate());
     else if (auto seconds = posInfo.getTimeInSeconds())
       captureTimelineOffsetSeconds = std::max(0.0, *seconds);
     else
@@ -868,7 +889,7 @@ void PitchNetAudioProcessor::processNonARAMode(
     captureHostPosition = *samples;
   else if (auto seconds = posInfo.getTimeInSeconds())
     captureHostPosition = static_cast<juce::int64>(
-        std::llround(*seconds * hostSampleRate));
+        std::llround(*seconds * getHostSampleRate()));
   const auto previousHold = captureController->getHoldReason();
   captureController->processBlock(buffer, hostIsPlaying, captureHostPosition);
   const auto hold = captureController->getHoldReason();
@@ -901,7 +922,7 @@ void PitchNetAudioProcessor::processNonARAMode(
 
   if (captureController->shouldFinalize()) {
     NonAraCaptureController::FinalizeResult result;
-    if (captureController->finalizeCapture(hostSampleRate, result))
+    if (captureController->finalizeCapture(getHostSampleRate(), result))
       dispatchFinalizedCapture(result);
     disarmCaptureUi();
   }
@@ -941,12 +962,83 @@ void PitchNetAudioProcessor::stopCapture() {
   handleAsyncUpdate();
 }
 
+void PitchNetAudioProcessor::refreshAtomicHasCachedProject() noexcept {
+  bool hasAny = (araAnalysisProjectSnapshot != nullptr);
+  bool hasHydrated = false;
+  if (araAnalysisProjectSnapshot != nullptr) {
+    const auto &audio = araAnalysisProjectSnapshot->getAudioData();
+    hasHydrated =
+        (araAnalysisProjectSnapshot->isPolyphonic() ||
+         araAnalysisProjectSnapshot->getPendingPolyphonicRestore() != nullptr)
+            ? (araAnalysisProjectSnapshot->getPolyphonicTake() != nullptr &&
+               audio.waveform.getNumSamples() > 0 &&
+               audio.originalWaveform.getNumSamples() > 0)
+            : (audio.getNumFrames() > 0 &&
+               audio.waveform.getNumSamples() > 0 &&
+               audio.originalWaveform.getNumSamples() > 0);
+  }
+#if JucePlugin_Enable_ARA
+  if (!hasAny)
+    hasAny = hasAnyAraRegionProject();
+  if (!hasHydrated) {
+    for (const auto &entry : araRegions) {
+      if (entry.second.project == nullptr)
+        continue;
+      if (araRegionProjectNeedsSourceHydration(entry.first))
+        continue;
+      const auto &audio = entry.second.project->getAudioData();
+      const bool entryHydrated =
+          (entry.second.project->isPolyphonic() ||
+           entry.second.project->getPendingPolyphonicRestore() != nullptr)
+              ? (entry.second.project->getPolyphonicTake() != nullptr &&
+                 audio.waveform.getNumSamples() > 0 &&
+                 audio.originalWaveform.getNumSamples() > 0)
+              : (audio.getNumFrames() > 0 &&
+                 audio.waveform.getNumSamples() > 0 &&
+                 audio.originalWaveform.getNumSamples() > 0);
+      if (entryHydrated) {
+        hasHydrated = true;
+        break;
+      }
+    }
+  }
+#endif
+  atomicHasCachedProject.store(hasAny, std::memory_order_relaxed);
+  atomicHasHydratedProject.store(hasHydrated, std::memory_order_relaxed);
+}
+
+void PitchNetAudioProcessor::updateHeadlessAudioSnapshot(
+    const Project *project) {
+  std::shared_ptr<const HeadlessAudioSnapshot> next;
+  if (project != nullptr) {
+    const auto &buf = project->getPlaybackBuffer();
+    if (buf.getNumSamples() > 0 && buf.getNumChannels() > 0) {
+      auto copy = std::make_shared<HeadlessAudioSnapshot>();
+      copy->waveform.makeCopyOf(buf);
+      copy->sampleRate = project->getAudioData().sampleRate;
+      next = std::move(copy);
+    }
+  }
+  {
+    const juce::ScopedLock lock(headlessAudioSnapshotLock);
+    headlessAudioSnapshot = std::move(next);
+  }
+  refreshAtomicHasCachedProject();
+}
+
 void PitchNetAudioProcessor::bindRealtimeProcessorHeadless() {
-  if (mainComponent != nullptr)
+  if (hasEditorOpenAtomic())
     return; // an open editor drives the binding
-  if (!araAnalysisProjectSnapshot)
+  std::shared_ptr<const HeadlessAudioSnapshot> snapshot;
+  {
+    const juce::ScopedLock lock(headlessAudioSnapshotLock);
+    snapshot = headlessAudioSnapshot;
+  }
+  if (!snapshot) {
+    realtimeProcessor.setProject(nullptr);
     return; // nothing analyzed yet
-  realtimeProcessor.setProject(araAnalysisProjectSnapshot.get());
+  }
+  realtimeProcessor.setAudioSnapshot(snapshot->waveform, snapshot->sampleRate);
 }
 
 void PitchNetAudioProcessor::startPluginPreview(double startSeconds,
@@ -974,9 +1066,10 @@ void PitchNetAudioProcessor::startPluginAudition(
   // sample.
   const double sourceRate =
       std::isfinite(sampleRate) && sampleRate > 0.0 ? sampleRate : 44100.0;
+  const double srNow = getHostSampleRate();
   const double targetRate =
-      std::isfinite(hostSampleRate) && hostSampleRate > 0.0
-          ? hostSampleRate
+      std::isfinite(srNow) && srNow > 0.0
+          ? srNow
           : sourceRate;
   auto preview = std::make_shared<juce::AudioBuffer<float>>();
 
@@ -1124,7 +1217,8 @@ bool PitchNetAudioProcessor::processPluginPreview(
   if (!realtimeProcessor.isReady())
     return false;
 
-  const double sr = hostSampleRate > 0.0 ? hostSampleRate : 44100.0;
+  const double srNow = getHostSampleRate();
+  const double sr = srNow > 0.0 ? srNow : 44100.0;
   const auto startSample = static_cast<juce::int64>(
       std::llround(pluginPreview.startSeconds.load() * sr));
   const auto endSample = static_cast<juce::int64>(
@@ -1282,7 +1376,7 @@ void PitchNetAudioProcessor::finalizeCaptureForHostStop() {
                juce::String(captureController->getCapturedSampleCount()) +
                " editor=" + juce::String((int)(mainComponent != nullptr)));
   NonAraCaptureController::FinalizeResult result;
-  if (captureController->finalizeCapture(hostSampleRate, result)) {
+  if (captureController->finalizeCapture(getHostSampleRate(), result)) {
     // Copy now: prepareToPlay() may resize the capture buffer right after us,
     // and the host may ask for state (then destroy us) before any async
     // callback runs - Ableton does exactly that when freezing.
@@ -1310,7 +1404,7 @@ void PitchNetAudioProcessor::dispatchLiveCaptureUpdate() {
       mainComponent->getComponent());
   juce::MessageManager::callAsync(
       [safeMain, controller, state, generation,
-       sampleRate = hostSampleRate]() {
+       sampleRate = getHostSampleRate()]() {
         if (generation != state->generation.load()) {
           state->pending.store(false);
           return;
@@ -1638,6 +1732,7 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
   araAnalysisReady = false;
   araAnalysisTimelineOffsetSeconds = std::max(0.0, timelineOffsetSeconds);
   araAnalysisProjectSnapshot.reset();
+  updateHeadlessAudioSnapshot(nullptr);
   invalidateAraAnalysisProjectJson();
 
   if (mainComponent) {
@@ -1854,6 +1949,7 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
 
         araAnalysisProjectSnapshot =
             std::make_unique<Project>(*completedProject);
+        updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
         invalidateAraAnalysisProjectJson();
         araAnalysisLoading = false;
         araAnalysisReady = araAnalysisProjectSnapshot != nullptr;
@@ -1884,6 +1980,7 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
           if (auto *positionedProject = mainComponent->getProject()) {
             araAnalysisProjectSnapshot =
                 std::make_unique<Project>(*positionedProject);
+            updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
             invalidateAraAnalysisProjectJson();
           }
           if (araAnalysisProjectSnapshot)
@@ -1899,6 +1996,8 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
           publishPersistentProjectSnapshot(*araAnalysisProjectSnapshot);
           bindRealtimeProcessorHeadless();
         }
+        if (ipcBridge)
+          ipcBridge->refreshDescriptorAsync();
       },
       std::move(captureOptions));
 }
@@ -1933,11 +2032,15 @@ void PitchNetAudioProcessor::refreshOriginalPlayback() {
 }
 
 void PitchNetAudioProcessor::requestPluginProjectRender(
-    const Project &projectToRender, PitchNetAudioModification* target) {
+    const Project &projectToRender, PitchNetAudioModification* target,
+    bool forceActiveAraRegion) {
   bool renderActiveAraRegion = false;
 #if JucePlugin_Enable_ARA
   renderActiveAraRegion =
-      target != nullptr || (canvasShowsActiveAraRegion && activeRegionKey.isNotEmpty());
+      target != nullptr ||
+      ((canvasShowsActiveAraRegion || forceActiveAraRegion) && activeRegionKey.isNotEmpty());
+#else
+  juce::ignoreUnused(forceActiveAraRegion);
 #endif
 
   if (renderActiveAraRegion) {
@@ -1987,19 +2090,23 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
   const auto renderRegionRevision =
       renderActiveAraRegion ? araRegions[renderRegionKey].revision : 0;
   auto *renderModification = target != nullptr ? target : activeModification;
-  const auto renderStartSampleInModification = target != nullptr ? 0 : activeStartSampleInModification;
-  const double renderRegionStartSeconds = target != nullptr ? 0.0 : activeRegionStartSeconds;
-  const double renderRegionEndSeconds = target != nullptr
-      ? projectToRender.getAudioData().waveform.getNumSamples() /
-          double(std::max(1, projectToRender.getAudioData().sampleRate))
-      : activeRegionEndSeconds;
+  const bool targetIsActiveMod =
+      (target == nullptr || target == activeModification);
+  const auto renderStartSampleInModification =
+      targetIsActiveMod ? activeStartSampleInModification : 0;
+  const double renderRegionStartSeconds =
+      targetIsActiveMod ? activeRegionStartSeconds : 0.0;
+  const double renderRegionEndSeconds = targetIsActiveMod
+      ? activeRegionEndSeconds
+      : projectToRender.getAudioData().waveform.getNumSamples() /
+            double(std::max(1, projectToRender.getAudioData().sampleRate));
   std::vector<juce::Range<int>> renderChangedSampleRanges;
 #if JucePlugin_Enable_ARA
   if (renderActiveAraRegion) {
     const auto &audioData = projectToRender.getAudioData();
     const double renderRate =
         audioData.sampleRate > 0 ? static_cast<double>(audioData.sampleRate)
-                                 : hostSampleRate;
+                                 : getHostSampleRate();
     renderChangedSampleRanges =
         collectDirtyModificationSampleRanges(projectToRender, renderRate);
   }
@@ -2024,8 +2131,13 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
           const auto current = araRegions.find(renderRegionKey);
           if (current == araRegions.end() ||
               current->second.revision != renderRegionRevision) {
-            if (target != nullptr) modificationRenders[renderRegionKey].pending.store(false);
-            else regionCanvasRenderPendingRerun.store(false);
+            if (target != nullptr) {
+              if (auto it = modificationRenders.find(renderRegionKey);
+                  it != modificationRenders.end())
+                it->second.pending.store(false);
+            } else {
+              regionCanvasRenderPendingRerun.store(false);
+            }
             return; // The host split/replaced this project's note and audio data.
           }
         }
@@ -2057,8 +2169,18 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
             else
               araRegions[renderRegionKey].project =
                   std::make_unique<Project>(*renderedProject);
-            if (renderRegionKey == activeRegionKey)
-              publishPersistentProjectSnapshot(*renderedProject);
+            araRegions[renderRegionKey].lastEditEpoch = nextAraEditEpoch();
+            refreshAtomicHasCachedProject();
+            if (renderRegionKey == activeRegionKey) {
+              const Project &snapshotSource =
+                  persistentProject != nullptr ? *persistentProject
+                                               : *renderedProject;
+              araAnalysisProjectSnapshot =
+                  std::make_unique<Project>(snapshotSource);
+              updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
+              invalidateAraAnalysisProjectJson();
+              publishPersistentProjectSnapshot(snapshotSource);
+            }
 
             if (renderModification != nullptr) {
               juce::MemoryBlock projectArchive;
@@ -2080,7 +2202,7 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
               const double processedRate =
                   audioData.sampleRate > 0
                       ? static_cast<double>(audioData.sampleRate)
-                      : hostSampleRate;
+                      : getHostSampleRate();
               // The project is stored in modification time and spans the
               // whole modification, so publish it whole. Each region maps its
               // own span out of it via getStartInAudioModificationSamples().
@@ -2133,6 +2255,7 @@ void PitchNetAudioProcessor::requestPluginProjectRender(
                 araAnalysisTimelineOffsetSeconds;
             araAnalysisProjectSnapshot =
                 std::make_unique<Project>(*renderedProject);
+            updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
             invalidateAraAnalysisProjectJson();
             araAnalysisReady = true;
             publishPersistentProjectSnapshot(*renderedProject);
@@ -2199,7 +2322,12 @@ void PitchNetAudioProcessor::updateProjectStateFromEditor(
   const Project &stateProject =
       araRegionScopedProject != nullptr ? *araRegionScopedProject : project;
 
-  araAnalysisProjectSnapshot = std::make_unique<Project>(stateProject);
+  if (&stateProject != araAnalysisProjectSnapshot.get()) {
+    araAnalysisProjectSnapshot = std::make_unique<Project>(stateProject);
+    updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
+  } else {
+    updateHeadlessAudioSnapshot(&stateProject);
+  }
   invalidateAraAnalysisProjectJson();
   araAnalysisReady =
       stateProject.getAudioData().waveform.getNumSamples() > 0 &&
@@ -2216,6 +2344,7 @@ void PitchNetAudioProcessor::updateProjectStateFromEditor(
   // audio, so the renderer played the composite's leading silence at the
   // region position (the old realtime-processor safety net masked this).
   if (canvasShowsActiveAraRegion && activeRegionKey.isNotEmpty()) {
+    araRegions[activeRegionKey].lastEditEpoch = nextAraEditEpoch();
     if (activeModification != nullptr) {
       juce::MemoryBlock projectArchive;
       if (serializeAraRegionProject(activeRegionKey, projectArchive))
@@ -2242,7 +2371,7 @@ void PitchNetAudioProcessor::updateProjectStateFromEditor(
       const double processedRate =
           stateProject.getAudioData().sampleRate > 0
               ? static_cast<double>(stateProject.getAudioData().sampleRate)
-              : hostSampleRate;
+              : getHostSampleRate();
       if (processed.getNumSamples() > 0) {
         // Modification-scoped project: publish it whole at offset zero.
         ARA_DIAG("publish[edit] mod=" + ARA_DIAG_PTR(activeModification) +
@@ -2279,6 +2408,8 @@ void PitchNetAudioProcessor::updateProjectStateFromEditor(
     }
   }
 #endif
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 #if JucePlugin_Enable_ARA
@@ -2527,6 +2658,7 @@ bool PitchNetAudioProcessor::restoreProjectJsonToProcessorState(
   // snapshot on the next read.
   setAraAnalysisProjectJson(projectJson);
   araAnalysisProjectSnapshot = std::make_unique<Project>(*restoredProject);
+  updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
   araAnalysisLoading = false;
   araAnalysisReady =
       restoredProject->getAudioData().waveform.getNumSamples() > 0 &&
@@ -2557,6 +2689,7 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
         restoredProject->getAudioData().timelineOffsetSeconds;
     invalidateAraAnalysisProjectJson();
     araAnalysisProjectSnapshot = std::make_unique<Project>(*restoredProject);
+    updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
     araAnalysisLoading = false;
     araAnalysisReady =
         restoredProject->getAudioData().waveform.getNumSamples() > 0 &&
@@ -2602,6 +2735,7 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
       cachedPitchOffset = project->getGlobalPitchOffset();
       cachedFormantShift = project->getFormantShift();
       araAnalysisProjectSnapshot = std::make_unique<Project>(*project);
+      updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
       invalidateAraAnalysisProjectJson();
       publishPersistentProjectSnapshot(*project);
       startCapturePolyphonicRestore();
@@ -2655,6 +2789,7 @@ void PitchNetAudioProcessor::setMainComponent(IMainView *mc) {
     canvasShowsActiveAraRegion = false;
 
   mainComponent = mc;
+  atomicHasEditor.store(mc != nullptr, std::memory_order_relaxed);
   if (mc) {
     if (!araAnalysisController)
       araAnalysisController = makeAnalysisController();
@@ -2724,6 +2859,7 @@ void PitchNetAudioProcessor::setMainComponent(IMainView *mc) {
                                        ->convertTo0to1(
                                            project->getFormantShift()));
         araAnalysisProjectSnapshot = std::make_unique<Project>(*project);
+        updateHeadlessAudioSnapshot(araAnalysisProjectSnapshot.get());
         invalidateAraAnalysisProjectJson();
         araAnalysisReady =
             project->getAudioData().waveform.getNumSamples() > 0 &&
@@ -2742,18 +2878,12 @@ void PitchNetAudioProcessor::setMainComponent(IMainView *mc) {
     pushTimelineDisplayOffset();
 #endif
   } else {
-    // The editor is closing, but ARA playback/bounce must keep working
-    // headlessly. Re-point the realtime processor at the persistent backend
-    // project snapshot (which holds the edited, synthesized waveform) and the
-    // processor-owned vocoder, instead of nulling it and falling back to the
-    // raw, unedited ARA source (which would lose edits and buzz from per-block
-    // resampling).
-    if (araAnalysisProjectSnapshot) {
-      bindRealtimeProcessorHeadless();
-    } else {
-      realtimeProcessor.setProject(nullptr);
-    }
+    // Always rebind or clear realtimeProcessor when closing the editor so it
+    // can never retain a dangling pointer to mainComponent's destroyed Project.
+    bindRealtimeProcessorHeadless();
   }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 juce::AudioProcessorEditor *PitchNetAudioProcessor::createEditor() {
@@ -2887,6 +3017,9 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
         regionState.undoManager->clear();
     }
     araRegions.clear();
+    updateHeadlessAudioSnapshot(nullptr);
+    if (!hasEditorOpenAtomic())
+      realtimeProcessor.setProject(nullptr);
 #if JucePlugin_Enable_ARA
     activeRegionKey.clear();
   activeRegionSelector.clear();
@@ -2896,6 +3029,8 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
 #endif
     if (mainComponent)
       mainComponent->bindUndoManager(undoManager.get());
+    if (ipcBridge)
+      ipcBridge->refreshDescriptorAsync();
   };
 
   {
@@ -3116,6 +3251,7 @@ void PitchNetAudioProcessor::installAraRegionProject(
   }
   auto &state = araRegions[key];
   ++state.revision;
+  state.lastEditEpoch = 0;
   // Old undo actions hold pointers to the previous notes and must not survive
   // replacement of that project. The host owns undo of region split/glue.
   state.ensureUndoManager()->clear();
@@ -3125,6 +3261,7 @@ void PitchNetAudioProcessor::installAraRegionProject(
     canvasShowsActiveAraRegion = false;
   }
   state.project = std::move(project);
+  refreshAtomicHasCachedProject();
   if (key == activeRegionKey) {
     updateActiveAraRegionProperties(region);
     showAraRegionProjectIfActive(key);
@@ -3170,6 +3307,8 @@ void PitchNetAudioProcessor::setActiveAraRegion(
         updateActiveAraRegionProperties(region);
       }
       bindAraUndoManager(araRegions[key].ensureUndoManager());
+      if (ipcBridge)
+        ipcBridge->refreshDescriptorAsync();
       return;
     }
   }
@@ -3262,9 +3401,11 @@ void PitchNetAudioProcessor::setActiveAraRegion(
       mainComponent->showAnalysisProgress(0.0);
       // requestRegionCanvasAnalysis() hydrates restored state when possible,
       // otherwise it starts analysis. It may have to wait for sample access.
-      araDocumentController->requestRegionCanvasAnalysis(region);
+      araDocumentController->requestRegionCanvasAnalysis(region, this);
     }
   }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 std::pair<double, double>
@@ -3451,7 +3592,7 @@ void PitchNetAudioProcessor::updateAraTrackAnalysisQueue(
   trackAnalysisAttempted.insert(pitchnetRegionKey(*next));
   mainComponent->showAnalysisProgress((double)trackAnalysisFinished /
                                       std::max(1, trackAnalysisTotal));
-  araDocumentController->requestRegionCanvasAnalysis(next);
+  araDocumentController->requestRegionCanvasAnalysis(next, this);
   if (!isAraCanvasWorkerRunning()) {
     ++trackAnalysisFinished; // A read failure must not stall the entire queue.
     if (!hasAraRegionProject(pitchnetRegionKey(*next))) {
@@ -3666,7 +3807,7 @@ void PitchNetAudioProcessor::changeAraTrackAnalysisMode(const AnalysisModeState 
     return;
   auto *current = araDocumentController->getCurrentPlaybackRegion();
   if (current != nullptr && current->getRegionSequence() == sequence)
-    araDocumentController->requestRegionCanvasAnalysis(current);
+    araDocumentController->requestRegionCanvasAnalysis(current, this);
 }
 
 bool PitchNetAudioProcessor::activeAraTrackHasEdits() {
@@ -3786,6 +3927,8 @@ void PitchNetAudioProcessor::startAraRegionAnalysis(
         // edits persist across switches.
         auto &regionState = araRegions[regionKey];
         regionState.project = std::make_unique<Project>(*project);
+        regionState.lastEditEpoch = 0;
+        refreshAtomicHasCachedProject();
         auto *regionUndoManager = regionState.ensureUndoManager();
         regionUndoManager->clear();
         const bool completedPendingRegion =
@@ -3879,6 +4022,8 @@ void PitchNetAudioProcessor::startAraRegionAnalysis(
         if (mainComponent && !trackAnalysisRunning &&
             (regionKey == activeRegionKey || completedPendingRegion))
           mainComponent->hideAnalysisProgress();
+        if (ipcBridge)
+          ipcBridge->refreshDescriptorAsync();
       },
       std::move(options));
 }
@@ -3905,6 +4050,8 @@ void PitchNetAudioProcessor::releaseAraModificationCanvas(
   activeRegionKey.clear();
   activeRegionSelector.clear();
   canvasShowsActiveAraRegion = false;
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 // The host is destroying the selected region. Its selector would outlive it,
@@ -3957,6 +4104,9 @@ void PitchNetAudioProcessor::forgetAraModification(
       it->second.undoManager->clear();
     araRegions.erase(it);
   }
+  refreshAtomicHasCachedProject();
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 bool PitchNetAudioProcessor::serializeAraRegionProject(
@@ -4131,6 +4281,8 @@ bool PitchNetAudioProcessor::hydrateAraRegionProject(
     pendingRegionCanvasAnalysisKey.clear();
     regionCanvasAnalysisPending.store(false);
   }
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
   return true;
 }
 
@@ -4370,6 +4522,8 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
 
     auto &archivedState = araRegions[regionKey];
     archivedState.project = std::move(project);
+    archivedState.lastEditEpoch = 0;
+    refreshAtomicHasCachedProject();
     archivedState.ensureUndoManager()->clear();
     for (auto& entry : trackUndoManagers) entry.second->removeContext(regionKey);
 
@@ -4414,10 +4568,12 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
           pendingRegionCanvasAnalysisKey = liveKey;
           regionCanvasAnalysisPending.store(true);
           araDocumentController->setCurrentPlaybackRegion(region);
-          araDocumentController->requestRegionCanvasAnalysis(region);
+          araDocumentController->requestRegionCanvasAnalysis(region, this);
           break;
         }
       }
+      if (ipcBridge)
+        ipcBridge->refreshDescriptorAsync();
       return;
     }
 
@@ -4436,6 +4592,8 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
       const auto span = activeRegionSpanInModificationTime();
       mainComponent->focusTimelineRange(span.first, span.second);
     }
+    if (ipcBridge)
+      ipcBridge->refreshDescriptorAsync();
   };
 
   auto project = std::make_unique<Project>();
@@ -4472,18 +4630,45 @@ void PitchNetAudioProcessor::adoptMacroParameters(Project &project) {
   project.setMacroParameters(macroParameters);
 }
 
+void PitchNetAudioProcessor::refreshIpcDescriptorAsync() {
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
+}
+
+void PitchNetAudioProcessor::detachAraDocumentController(
+    PitchNetDocumentController *dc) noexcept {
+  std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
+  if (araDocumentController == dc)
+    araDocumentController = nullptr;
+}
+
 void PitchNetAudioProcessor::setAraDocumentController(
     PitchNetDocumentController *dc) {
-  if (araDocumentController != nullptr && araDocumentController != dc)
-    araDocumentController->releaseOwningProcessor(this);
+  std::shared_ptr<AraControllerLifetime> oldCtrl;
+  const auto newCtrl = dc != nullptr ? dc->getControllerLifetime() : nullptr;
+  {
+    std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
+    if (araDocumentController != dc) {
+      oldCtrl = araRegistration->boundController;
+      araRegistration->boundController = newCtrl;
+      araDocumentController = dc;
+    }
+  }
 
-  araDocumentController = dc;
+  if (oldCtrl && oldCtrl != newCtrl) {
+    std::lock_guard<std::mutex> ctrlLock(oldCtrl->mutex);
+    if (oldCtrl->alive.load(std::memory_order_acquire) &&
+        oldCtrl->controller != nullptr) {
+      oldCtrl->controller->unregisterProcessor(araRegistration);
+      oldCtrl->controller->releaseEditorProcessor(araRegistration);
+      oldCtrl->controller->releaseOwningProcessor(araRegistration);
+    }
+  }
+
   refreshOriginalPlayback();
   if (dc) {
-    dc->setOwningProcessor(this);
-    dc->setRealtimeProcessor(&realtimeProcessor);
-    if (araAnalysisProjectSnapshot)
-      dc->setDocumentProjectSnapshot(*araAnalysisProjectSnapshot, false);
+    dc->registerProcessor(araRegistration);
+    dc->setOwningProcessor(araRegistration);
   }
 }
 
@@ -4500,18 +4685,6 @@ void PitchNetAudioProcessor::ensureHeadlessAraBinding() {
   if (auto *pr = getPlaybackRenderer<PitchNetPlaybackRenderer>()) {
     if (auto *dc = pr->getDocController()) {
       setAraDocumentController(dc);
-
-      // Own the persistence callbacks at the processor (capturing the
-      // processor, which outlives the editor) so an ARA archive can be restored
-      // headlessly. If restore data arrived earlier, the controller applies it
-      // synchronously here.
-      dc->setPersistenceCallbacks(
-          [this](juce::MemoryBlock &destData) {
-            return serializePersistentProjectState(destData, true);
-          },
-          [this](const void *data, size_t sizeInBytes) {
-            return restorePersistentProjectState(data, sizeInBytes);
-          });
     }
   }
 
@@ -4525,9 +4698,33 @@ void PitchNetAudioProcessor::ensureHeadlessAraBinding() {
 void PitchNetAudioProcessor::didBindToARA() noexcept {
   juce::AudioProcessorARAExtension::didBindToARA();
   ensureHeadlessAraBinding();
+  if (ipcBridge)
+    ipcBridge->refreshDescriptorAsync();
 }
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
+  // Detach from the shared ARA document controller BEFORE tearing down ipcBridge
+  // or worker members so concurrent controller lookups/callbacks cannot race
+  // against a half-destroyed processor.
+  std::shared_ptr<AraControllerLifetime> oldCtrl;
+  {
+    std::lock_guard<std::recursive_mutex> lk(araRegistration->lifecycleMutex);
+    araRegistration->alive.store(false, std::memory_order_release);
+    araRegistration->processor = nullptr;
+    oldCtrl = std::move(araRegistration->boundController);
+    araDocumentController = nullptr;
+  }
+  if (oldCtrl) {
+    std::lock_guard<std::mutex> ctrlLock(oldCtrl->mutex);
+    if (oldCtrl->alive.load(std::memory_order_acquire) &&
+        oldCtrl->controller != nullptr) {
+      oldCtrl->controller->unregisterProcessor(araRegistration);
+      oldCtrl->controller->releaseEditorProcessor(araRegistration);
+      oldCtrl->controller->releaseOwningProcessor(araRegistration);
+    }
+  }
+
+  ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();
   captureTakeLauncher.callback = nullptr;
   CAPTURE_DIAG("processor destroyed this=" + CAPTURE_DIAG_ID(this) +
@@ -4549,13 +4746,6 @@ PitchNetAudioProcessor::~PitchNetAudioProcessor() {
     regionCanvasController->requestShutdown();
 
   cancelPendingUpdate();
-  // The document controller can outlive this processor while the host releases
-  // ARA objects. Drop only the binding that belongs to this processor so later
-  // callbacks cannot use stale raw pointers or processor-capturing lambdas.
-  if (araDocumentController) {
-    araDocumentController->releaseEditorProcessor(this);
-    araDocumentController->releaseOwningProcessor(this);
-  }
 }
 #else
 void PitchNetAudioProcessor::changeAraTrackAnalysisMode(const AnalysisModeState &) {}
@@ -4565,6 +4755,7 @@ void PitchNetAudioProcessor::publishPersistentProjectSnapshot(
     const Project &) {}
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
+  ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();
   captureTakeLauncher.callback = nullptr;
   CAPTURE_DIAG("processor destroyed this=" + CAPTURE_DIAG_ID(this) +

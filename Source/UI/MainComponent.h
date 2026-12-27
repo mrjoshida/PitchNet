@@ -312,6 +312,8 @@ public:
                            bool enabled, bool hasRange) override;
   void notifyHostStopped() override; // Called when host stops playback
   void triggerResynthesis() override; // Triggered by DAW parameter automation
+  void onExternalProjectMutation(bool noteListChanged) override;
+  bool isInteractiveDragActive() const override;
 
 private:
   void openFile();

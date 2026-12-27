@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <thread>
@@ -34,6 +35,21 @@ class IMainView;
 class PitchNetAudioProcessor;
 class PitchNetDocumentController;
 class PitchNetEditorRenderer;
+
+struct AraControllerLifetime {
+  explicit AraControllerLifetime(PitchNetDocumentController *c)
+      : controller(c) {}
+  std::mutex mutex;
+  PitchNetDocumentController *controller = nullptr;
+  std::atomic<bool> alive{true};
+};
+
+struct AraProcessorRegistration {
+  std::recursive_mutex lifecycleMutex;
+  PitchNetAudioProcessor *processor = nullptr;
+  std::atomic<bool> alive{true};
+  std::shared_ptr<AraControllerLifetime> boundController;
+};
 
 /** Live ownership key for an audio modification.
 
@@ -300,6 +316,8 @@ private:
 
   void didAddPlaybackRegion(
       ARA::PlugIn::PlaybackRegion *playbackRegion) noexcept override;
+  void willRemovePlaybackRegion(
+      ARA::PlugIn::PlaybackRegion *playbackRegion) noexcept override;
   void didAddRegionSequence(
       ARA::PlugIn::RegionSequence *regionSequence) noexcept override;
   void willRemoveRegionSequence(
@@ -428,27 +446,40 @@ public:
   // active region, switches the canvas to it). Used for selection-driven
   // per-region editing without disturbing the composite pipeline.
   bool isHostEditing() const { return hostEditing; }
-  void requestRegionCanvasAnalysis(juce::ARAPlaybackRegion *region);
+  bool requestRegionCanvasAnalysis(juce::ARAPlaybackRegion *region,
+                                   PitchNetAudioProcessor *targetProcessor = nullptr);
   void setCurrentPlaybackRegion(juce::ARAPlaybackRegion *region);
 
-  void setMainComponent(IMainView *mc);
+  void setMainComponent(IMainView *mc, bool restorePending = true);
   IMainView *getMainComponent() const { return mainComponent; }
+  const std::shared_ptr<AraControllerLifetime> &getControllerLifetime() const noexcept {
+    return controllerLifetime;
+  }
   void setPersistenceCallbacks(
       std::function<bool(juce::MemoryBlock &)> serializeProjectState,
       std::function<bool(const void *, size_t)> restoreProjectState);
-  void setRealtimeProcessor(RealtimePitchProcessor *processor) {
-    realtimeProcessor = processor;
+  void setRealtimeProcessor(RealtimePitchProcessor *processor) noexcept {
+    realtimeProcessor.store(processor, std::memory_order_release);
   }
   RealtimePitchProcessor *getRealtimeProcessor();
-  void setOwningProcessor(PitchNetAudioProcessor *processor);
-  void releaseOwningProcessor(PitchNetAudioProcessor *processor);
+  void registerProcessor(const std::shared_ptr<AraProcessorRegistration> &reg);
+  void unregisterProcessor(const std::shared_ptr<AraProcessorRegistration> &reg);
+  void setOwningProcessor(const std::shared_ptr<AraProcessorRegistration> &reg);
+  void releaseOwningProcessor(const std::shared_ptr<AraProcessorRegistration> &reg);
   // ARA hosts may bind several processor instances to one document controller.
   // Keep the processor that owns the visible editor separate from the
   // headless/playback owner so canvas work cannot be dispatched to a processor
   // with no UI.
   void setEditorProcessor(PitchNetAudioProcessor *processor);
   void releaseEditorProcessor(PitchNetAudioProcessor *processor);
+  void releaseEditorProcessor(const std::shared_ptr<AraProcessorRegistration> &reg);
+  std::shared_ptr<AraProcessorRegistration> getEditorRegistration() const;
   void ensureHeadlessPlaybackBinding();
+  void markDescriptorsDirty() noexcept {
+    descriptorRefreshRequested.store(true, std::memory_order_release);
+  }
+  void drainPendingDescriptorRefreshes();
+  void flushPendingAraRegionProjects();
   void prepareDocumentPlayback(double sampleRate, int maxBlockSize);
   void setDocumentProjectSnapshot(const Project &project,
                                   bool notifyHost = true);
@@ -513,9 +544,26 @@ private:
   bool serializeDocumentProjectState(juce::MemoryBlock &destData) const;
   void restoreAraRegionProjectOrPend(const juce::String &regionKey,
                                      const void *data, size_t sizeInBytes);
-  void flushPendingAraRegionProjects();
   void snapshotRegionState(juce::ARAPlaybackRegion &region);
-  PitchNetAudioProcessor *getRegionCanvasProcessor() const;
+  std::shared_ptr<AraProcessorRegistration> getRegionCanvasRegistration() const;
+  std::shared_ptr<AraProcessorRegistration> findRegistrationForModificationKey(const juce::String &liveKey) const;
+  std::shared_ptr<AraProcessorRegistration> findRegistrationForRegion(const juce::ARAPlaybackRegion *region) const;
+  std::shared_ptr<AraProcessorRegistration> findRegistrationOwningModification(const juce::String &liveKey,
+                                                                               bool requireNonStub = false) const;
+  bool processorOwnsRegionOrSequence(const PitchNetAudioProcessor *processor,
+                                     const juce::ARAPlaybackRegion *region) const;
+  static int processorOwnershipRank(const PitchNetAudioProcessor *processor) noexcept;
+  static bool isPlaybackOnlyStubRank(int rank) noexcept { return rank <= 1; }
+  std::vector<std::shared_ptr<AraProcessorRegistration>> snapshotRegisteredProcessors() const;
+  mutable juce::CriticalSection registeredProcessorsLock;
+  std::vector<std::shared_ptr<AraProcessorRegistration>> registeredProcessors;
+  std::shared_ptr<AraProcessorRegistration> owningRegistration;
+  std::shared_ptr<AraProcessorRegistration> editorRegistration;
+  std::shared_ptr<AraControllerLifetime> controllerLifetime =
+      std::make_shared<AraControllerLifetime>(this);
+  std::atomic<bool> descriptorRefreshRequested{false};
+  mutable juce::CriticalSection persistenceLock;
+  std::uint64_t pendingRestoredProjectSerial = 0;
 
   bool hostEditing = false;
   bool hostMusicalTimelineDirty = false;
@@ -543,11 +591,9 @@ private:
   juce::ARAPlaybackRegion *currentPlaybackRegion = nullptr;
   std::vector<juce::ARAPlaybackRegion *> currentPlaybackRegions;
   double analysisTimelineSampleRate = 0.0;
-  RealtimePitchProcessor *realtimeProcessor = nullptr;
+  std::atomic<RealtimePitchProcessor *> realtimeProcessor{nullptr};
   std::unique_ptr<Project> documentProjectSnapshot;
   RealtimePitchProcessor documentRealtimeProcessor;
-  PitchNetAudioProcessor *owningProcessor = nullptr;
-  PitchNetAudioProcessor *editorProcessor = nullptr;
   AraPreviewState previewState;
   std::function<bool(juce::MemoryBlock &)> serializeProjectStateCallback;
   std::function<bool(const void *, size_t)> restoreProjectStateCallback;

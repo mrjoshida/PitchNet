@@ -1,4 +1,5 @@
 #include "HostSyncService.h"
+#include <thread>
 
 HostSyncService::HostSyncService()
     : atomicState(std::make_shared<AtomicSyncState>())
@@ -39,15 +40,21 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
     {
         newPosition.timeInSeconds = *timeInSeconds;
         newPosition.hasTimeInSeconds = true;
-        newPosition.timeInSamples = static_cast<juce::int64>(*timeInSeconds * sampleRate);
-        newPosition.hasTimeInSamples = true;
+        if (sampleRate > 0.0)
+        {
+            newPosition.timeInSamples = static_cast<juce::int64>(*timeInSeconds * sampleRate);
+            newPosition.hasTimeInSamples = true;
+        }
     }
     else if (auto timeInSamples = info.getTimeInSamples())
     {
         newPosition.timeInSamples = *timeInSamples;
         newPosition.hasTimeInSamples = true;
-        newPosition.timeInSeconds = static_cast<double>(*timeInSamples) / sampleRate;
-        newPosition.hasTimeInSeconds = true;
+        if (sampleRate > 0.0)
+        {
+            newPosition.timeInSeconds = static_cast<double>(*timeInSamples) / sampleRate;
+            newPosition.hasTimeInSeconds = true;
+        }
     }
 
     if (auto ppq = info.getPpqPosition())
@@ -110,17 +117,37 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
     currentState.tempo = newTempo;
     currentState.loop = newLoop;
 
-    // Update atomic state for UI thread
+    // Update atomic state for UI thread under a Boehm-style seqlock so
+    // getCurrentState() never observes mixed-frame fields on weak memory models.
     auto state = atomicState;
+    const auto seqBefore = state->seq.load(std::memory_order_relaxed);
+    state->seq.store(seqBefore + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    state->sampleRate.store(sampleRate, std::memory_order_relaxed);
     state->positionSeconds.store(newPosition.timeInSeconds, std::memory_order_relaxed);
+    state->timeInSamples.store(newPosition.timeInSamples, std::memory_order_relaxed);
+    state->ppqPosition.store(newPosition.ppqPosition, std::memory_order_relaxed);
+    state->ppqPositionOfLastBarStart.store(newPosition.ppqPositionOfLastBarStart, std::memory_order_relaxed);
+    state->barCount.store(newPosition.barCount, std::memory_order_relaxed);
+    state->hasTimeInSeconds.store(newPosition.hasTimeInSeconds, std::memory_order_relaxed);
+    state->hasTimeInSamples.store(newPosition.hasTimeInSamples, std::memory_order_relaxed);
+    state->hasPpqPosition.store(newPosition.hasPpqPosition, std::memory_order_relaxed);
+    state->hasPpqPositionOfLastBarStart.store(newPosition.hasPpqPositionOfLastBarStart, std::memory_order_relaxed);
+    state->hasBarCount.store(newPosition.hasBarCount, std::memory_order_relaxed);
     state->bpm.store(newTempo.bpm, std::memory_order_relaxed);
     state->timeSigNumerator.store(newTempo.timeSigNumerator, std::memory_order_relaxed);
     state->timeSigDenominator.store(newTempo.timeSigDenominator, std::memory_order_relaxed);
     state->hasBpm.store(newTempo.hasBpm, std::memory_order_relaxed);
     state->hasTimeSignature.store(newTempo.hasTimeSignature, std::memory_order_relaxed);
+    state->loopStartPpq.store(newLoop.loopStartPpq, std::memory_order_relaxed);
+    state->loopEndPpq.store(newLoop.loopEndPpq, std::memory_order_relaxed);
+    state->loopStartSeconds.store(newLoop.loopStartSeconds, std::memory_order_relaxed);
+    state->loopEndSeconds.store(newLoop.loopEndSeconds, std::memory_order_relaxed);
+    state->hasLoopPoints.store(newLoop.hasLoopPoints, std::memory_order_relaxed);
     state->isPlaying.store(newTransport.isPlaying, std::memory_order_relaxed);
     state->isRecording.store(newTransport.isRecording, std::memory_order_relaxed);
     state->isLooping.store(newTransport.isLooping, std::memory_order_relaxed);
+    state->seq.store(seqBefore + 2u, std::memory_order_release);
 
     // Notify UI thread of changes (coalesced)
 
@@ -181,7 +208,49 @@ void HostSyncService::updateFromPositionInfo(const juce::AudioPlayHead::Position
 
 HostSyncService::SyncState HostSyncService::getCurrentState() const
 {
-    return currentState;
+    SyncState snapshot;
+    const auto state = atomicState;
+    for (int attempt = 0;; ++attempt)
+    {
+        const auto s1 = state->seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u)
+        {
+            if (attempt >= 64)
+                std::this_thread::yield();
+            continue;
+        }
+        snapshot.sampleRate = state->sampleRate.load(std::memory_order_relaxed);
+        snapshot.transport.isPlaying = state->isPlaying.load(std::memory_order_relaxed);
+        snapshot.transport.isRecording = state->isRecording.load(std::memory_order_relaxed);
+        snapshot.transport.isLooping = state->isLooping.load(std::memory_order_relaxed);
+        snapshot.position.timeInSeconds = state->positionSeconds.load(std::memory_order_relaxed);
+        snapshot.position.timeInSamples = state->timeInSamples.load(std::memory_order_relaxed);
+        snapshot.position.ppqPosition = state->ppqPosition.load(std::memory_order_relaxed);
+        snapshot.position.ppqPositionOfLastBarStart = state->ppqPositionOfLastBarStart.load(std::memory_order_relaxed);
+        snapshot.position.barCount = state->barCount.load(std::memory_order_relaxed);
+        snapshot.position.hasTimeInSeconds = state->hasTimeInSeconds.load(std::memory_order_relaxed);
+        snapshot.position.hasTimeInSamples = state->hasTimeInSamples.load(std::memory_order_relaxed);
+        snapshot.position.hasPpqPosition = state->hasPpqPosition.load(std::memory_order_relaxed);
+        snapshot.position.hasPpqPositionOfLastBarStart = state->hasPpqPositionOfLastBarStart.load(std::memory_order_relaxed);
+        snapshot.position.hasBarCount = state->hasBarCount.load(std::memory_order_relaxed);
+        snapshot.tempo.bpm = state->bpm.load(std::memory_order_relaxed);
+        snapshot.tempo.timeSigNumerator = state->timeSigNumerator.load(std::memory_order_relaxed);
+        snapshot.tempo.timeSigDenominator = state->timeSigDenominator.load(std::memory_order_relaxed);
+        snapshot.tempo.hasBpm = state->hasBpm.load(std::memory_order_relaxed);
+        snapshot.tempo.hasTimeSignature = state->hasTimeSignature.load(std::memory_order_relaxed);
+        snapshot.loop.loopStartPpq = state->loopStartPpq.load(std::memory_order_relaxed);
+        snapshot.loop.loopEndPpq = state->loopEndPpq.load(std::memory_order_relaxed);
+        snapshot.loop.loopStartSeconds = state->loopStartSeconds.load(std::memory_order_relaxed);
+        snapshot.loop.loopEndSeconds = state->loopEndSeconds.load(std::memory_order_relaxed);
+        snapshot.loop.hasLoopPoints = state->hasLoopPoints.load(std::memory_order_relaxed);
+        snapshot.loop.isLoopEnabled = snapshot.transport.isLooping;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const auto s2 = state->seq.load(std::memory_order_relaxed);
+        if (s1 == s2)
+            return snapshot;
+        if (attempt >= 64)
+            std::this_thread::yield();
+    }
 }
 
 // ========== UI Thread Methods ==========

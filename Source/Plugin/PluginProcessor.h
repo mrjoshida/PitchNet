@@ -20,8 +20,13 @@ class EditorController;
 class Project;
 struct PolyphonicTake;
 struct PolyphonicRestore;
+struct AraProcessorRegistration;
 class PitchNetDocumentController;
 class PitchNetAudioModification;
+
+namespace pitchnet::ipc {
+class ProcessorIpcBridge;
+}
 
 /**
  * PitchNet Audio Processor
@@ -85,6 +90,11 @@ public:
 
   void getStateInformation(juce::MemoryBlock &destData) override;
   void setStateInformation(const void *data, int sizeInBytes) override;
+  void updateTrackProperties(const TrackProperties &properties) override;
+  juce::String getHostTrackName() const {
+    const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+    return hostTrackName;
+  }
 
   // Mode detection
   bool isARAModeActive() const;
@@ -104,6 +114,7 @@ public:
     }
   }
   PitchUndoManager* getTrackUndoManager(const juce::String& key);
+  PitchUndoManager* getUndoManager() const noexcept { return undoManager.get(); }
   std::function<PitchUndoManager*(const juce::String&)> onAraUndoManagerRequested;
   void bindAraUndoManager(PitchUndoManager* fallback);
   // Note assignment mode (the editor's, message thread): the clip on the
@@ -115,7 +126,8 @@ public:
   void setOriginalPlayback(bool enabled);
 
   void requestPluginProjectRender(const Project &project,
-                                  PitchNetAudioModification* target = nullptr);
+                                  PitchNetAudioModification* target = nullptr,
+                                  bool forceActiveAraRegion = false);
   // The user's choice of mode for the active clip's track: every clip on the
   // track is analysed again in it (their edits are discarded).
   void changeAraTrackAnalysisMode(const AnalysisModeState &next);
@@ -175,7 +187,21 @@ public:
 
   // Real-time processor access
   RealtimePitchProcessor &getRealtimeProcessor() { return realtimeProcessor; }
-  double getHostSampleRate() const { return hostSampleRate; }
+  double getHostSampleRate() const noexcept {
+    return hostSampleRate.load(std::memory_order_relaxed);
+  }
+
+  bool hasEditorOpenAtomic() const noexcept {
+    return atomicHasEditor.load(std::memory_order_relaxed);
+  }
+  bool hasCachedProjectAtomic() const noexcept {
+    return atomicHasCachedProject.load(std::memory_order_relaxed);
+  }
+  bool hasHydratedProjectAtomic() const noexcept {
+    return atomicHasHydratedProject.load(std::memory_order_relaxed);
+  }
+  void refreshAtomicHasCachedProject() noexcept;
+  void updateHeadlessAudioSnapshot(const Project *project);
 
 #if JucePlugin_Enable_ARA
   juce::AudioProcessorARAExtension *getARAClientExtensions();
@@ -185,6 +211,25 @@ public:
   // working headlessly after the editor closes; the processor clears it in its
   // destructor when the realtime processor actually goes away.
   void setAraDocumentController(PitchNetDocumentController *dc);
+  void detachAraDocumentController(PitchNetDocumentController *dc) noexcept;
+  const std::shared_ptr<AraProcessorRegistration> &getAraRegistration() const noexcept {
+    return araRegistration;
+  }
+  void refreshIpcDescriptorAsync();
+  static std::uint64_t nextAraEditEpoch() noexcept {
+    static std::atomic<std::uint64_t> epoch{1};
+    return epoch.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::uint64_t getAraRegionEditEpoch(const juce::String &key) const noexcept {
+    const auto it = araRegions.find(key);
+    return it != araRegions.end() ? it->second.lastEditEpoch : 0;
+  }
+  bool hasAnyAraRegionProject() const noexcept {
+    for (const auto &entry : araRegions)
+      if (entry.second.project != nullptr)
+        return true;
+    return false;
+  }
 
   // ARA bind hook: runs when the host binds this instance to ARA, including
   // when a saved project is loaded with the UI closed. Establishes the
@@ -213,6 +258,9 @@ public:
   juce::String getActiveAraRegionKey() const { return activeRegionKey; }
   juce::String getActiveAraRegionSelector() const {
     return activeRegionSelector;
+  }
+  std::uint64_t getAraCanvasEditSerial() const noexcept {
+    return araCanvasEditSerial;
   }
   // Read-only view of a modification's Project, for drawing the regions of a
   // track in Track mode. For the modification on the canvas this is the live
@@ -463,6 +511,7 @@ private:
   RealtimePitchProcessor realtimeProcessor;
 #if JucePlugin_Enable_ARA
   PitchNetDocumentController *araDocumentController = nullptr;
+  std::shared_ptr<AraProcessorRegistration> araRegistration;
 #endif
   IMainView *mainComponent = nullptr;
   // Hosts commonly destroy the editor when its window closes while retaining
@@ -472,7 +521,7 @@ private:
   int lastEditorHeight = 0;
   std::shared_ptr<HostUiSyncState> hostUiSyncState =
       std::make_shared<HostUiSyncState>();
-  double hostSampleRate = 44100.0;
+  std::atomic<double> hostSampleRate{44100.0};
 
   juce::String pendingStateJson;
   std::unique_ptr<EditorController> araAnalysisController;
@@ -505,6 +554,7 @@ private:
 
   struct AraRegionState {
     std::uint64_t revision = 0;
+    std::uint64_t lastEditEpoch = 0;
     std::unique_ptr<Project> project;
     std::unique_ptr<PitchUndoManager> undoManager;
 
@@ -670,6 +720,20 @@ private:
 
   // Plugin state version for forward/backward compatibility
   static constexpr int PLUGIN_STATE_VERSION = 1;
+
+  friend class pitchnet::ipc::ProcessorIpcBridge;
+  mutable juce::SpinLock hostTrackNameLock;
+  juce::String hostTrackName;
+  std::atomic<bool> atomicHasEditor{false};
+  std::atomic<bool> atomicHasCachedProject{false};
+  std::atomic<bool> atomicHasHydratedProject{false};
+  struct HeadlessAudioSnapshot {
+    juce::AudioBuffer<float> waveform;
+    int sampleRate = 0;
+  };
+  mutable juce::CriticalSection headlessAudioSnapshotLock;
+  std::shared_ptr<const HeadlessAudioSnapshot> headlessAudioSnapshot;
+  std::unique_ptr<pitchnet::ipc::ProcessorIpcBridge> ipcBridge;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PitchNetAudioProcessor)
 };

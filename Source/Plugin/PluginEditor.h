@@ -52,6 +52,8 @@ private:
 
 #if JucePlugin_Enable_ARA
     bool syncInitialARASelectionFromHost();
+    std::vector<juce::ARARegionSequence*> resolveInstanceRegionSequences(juce::ARADocument* document) const;
+    juce::ARARegionSequence* resolveInstanceRegionSequence(juce::ARADocument* document) const;
     // Regions this plugin instance can edit, newest host state each call:
     // the renderer's assignment when the host made one, otherwise whatever the
     // document controller discovered.
@@ -72,6 +74,8 @@ private:
     // Switch the canvas to a track the user clicked in the left side panel:
     // the region last edited on that track, else its first region in time.
     void activateAraTrackByKey(const juce::String& trackKey);
+  // Track selected explicitly via the side panel for Track-mode navigation.
+  juce::String userSelectedTrackKey;
     // Push a preview of every region on the active region's track to the
     // canvas and thumbnail, rebuilding only regions whose content changed.
     void publishAraRegionPreviews(

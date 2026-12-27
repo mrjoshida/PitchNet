@@ -134,3 +134,77 @@ add_executable(ProjectFileUiTests ProjectFileUiTests.cpp)
 target_link_libraries(ProjectFileUiTests PRIVATE pitchnet_ui)
 target_compile_features(ProjectFileUiTests PRIVATE cxx_std_17)
 add_test(NAME ProjectFileUiTests COMMAND ProjectFileUiTests)
+
+add_executable(HttpControlBridgeTests HttpControlBridgeTests.cpp
+    ../Source/UI/PianoRoll/NoteSplitter.cpp)
+target_link_libraries(HttpControlBridgeTests PRIVATE pitchnet_ipc pitchnet_core)
+target_compile_features(HttpControlBridgeTests PRIVATE cxx_std_17)
+add_test(NAME HttpControlBridgeTests COMMAND HttpControlBridgeTests)
+
+add_executable(ProcessorIpcTests ProcessorIpcTests.cpp)
+if(ARA_AVAILABLE)
+    target_sources(ProcessorIpcTests PRIVATE
+        ${ARA_SDK_PATH}/ARA_Library/PlugIn/ARAPlug.cpp
+        ${ARA_SDK_PATH}/ARA_Library/Dispatch/ARAPlugInDispatch.cpp
+        ${ARA_SDK_PATH}/ARA_Library/Utilities/ARAPitchInterpretation.cpp
+        ${ARA_SDK_PATH}/ARA_Library/Utilities/ARAChannelFormat.cpp)
+    target_include_directories(ProcessorIpcTests PRIVATE
+        ${ARA_SDK_PATH}
+        ${ARA_SDK_PATH}/ARA_API
+        ${ARA_SDK_PATH}/ARA_Library)
+    target_compile_definitions(ProcessorIpcTests PRIVATE JucePlugin_Enable_ARA=1)
+endif()
+target_link_libraries(ProcessorIpcTests PRIVATE PitchNetPlugin pitchnet_ipc pitchnet_ui pitchnet_core)
+target_compile_features(ProcessorIpcTests PRIVATE cxx_std_17)
+if(PITCHNET_DEV_BUILD)
+    set(_pitchnet_test_plugin_code 0x50544431)
+else()
+    set(_pitchnet_test_plugin_code 0x50544531)
+endif()
+target_compile_definitions(ProcessorIpcTests PRIVATE
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_APPLICATION_NAME_STRING="${PITCHNET_PRODUCT_NAME}"
+    JUCE_APPLICATION_VERSION_STRING="${PROJECT_VERSION}"
+    JucePlugin_Name="${PITCHNET_PRODUCT_NAME}"
+    JucePlugin_Manufacturer="Session Loops"
+    JucePlugin_ManufacturerCode=0x534c5053
+    JucePlugin_PluginCode=${_pitchnet_test_plugin_code}
+    JucePlugin_VersionString="${PROJECT_VERSION}"
+    JucePlugin_Desc="${PITCHNET_PRODUCT_NAME}"
+    JucePlugin_IsSynth=0
+    JucePlugin_WantsMidiInput=0
+    JucePlugin_ProducesMidiOutput=0
+    JucePlugin_IsMidiEffect=0
+    JucePlugin_EditorRequiresKeyboardFocus=1
+    JucePlugin_CFBundleIdentifier=${PITCHNET_BUNDLE_ID}
+    JucePlugin_ARAFactoryID="${PITCHNET_BUNDLE_ID}.arafactory.${PROJECT_VERSION}"
+    JucePlugin_ARADocumentArchiveID="${PITCHNET_BUNDLE_ID}.aradocumentarchive.1"
+    JucePlugin_ARACompatibleArchiveIDs=""
+    JucePlugin_ARAContentTypes=1
+    JucePlugin_ARATransformationFlags=0)
+if(APPLE AND ONNXRUNTIME_LIBRARY)
+    get_filename_component(_pitchnet_ort_dir "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+    set_target_properties(ProcessorIpcTests PROPERTIES BUILD_RPATH "${_pitchnet_ort_dir}")
+    # OnnxRuntime.cpp loads ../Frameworks/libonnxruntime.dylib relative to the binary parent dir.
+    add_custom_command(TARGET ProcessorIpcTests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ProcessorIpcTests>/../Frameworks"
+        COMMAND ${CMAKE_COMMAND} -E create_symlink "${ONNXRUNTIME_LIBRARY}" "$<TARGET_FILE_DIR:ProcessorIpcTests>/../Frameworks/libonnxruntime.dylib")
+elseif(UNIX AND NOT APPLE AND ONNXRUNTIME_LIBRARY)
+    get_filename_component(_pitchnet_ort_dir "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+    set_target_properties(ProcessorIpcTests PROPERTIES BUILD_RPATH "${_pitchnet_ort_dir}")
+elseif(WIN32 AND ONNXRUNTIME_LIBRARY)
+    if(MSVC)
+        target_link_options(ProcessorIpcTests PRIVATE "/DELAYLOAD:onnxruntime.dll")
+        target_link_libraries(ProcessorIpcTests PRIVATE delayimp)
+    endif()
+    get_filename_component(_pitchnet_ort_dir "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+    file(GLOB _pitchnet_ort_dlls "${_pitchnet_ort_dir}/*.dll")
+    if(NOT _pitchnet_ort_dlls)
+        file(GLOB _pitchnet_ort_dlls "${_pitchnet_ort_dir}/../bin/*.dll")
+    endif()
+    foreach(_dll IN LISTS _pitchnet_ort_dlls)
+        add_custom_command(TARGET ProcessorIpcTests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll}" "$<TARGET_FILE_DIR:ProcessorIpcTests>")
+    endforeach()
+endif()
+add_test(NAME ProcessorIpcTests COMMAND ProcessorIpcTests)

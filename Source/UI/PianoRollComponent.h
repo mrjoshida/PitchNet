@@ -605,6 +605,7 @@ public:
   // After notes were added or removed (split, merge and their undo): finds
   // the hovered note again and drops the Separation Tool's guide.
   void noteListChanged();
+  bool isInteractiveDragActive() const;
   void refreshTimelineExtent()
   {
     updateScrollBars();

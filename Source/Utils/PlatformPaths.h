@@ -55,6 +55,12 @@ namespace PlatformPaths
                                     .getChildFile(".local/share/Session Loops/PitchNet");
         if (perUserResources.getChildFile("models").isDirectory())
             return perUserResources;
+#elif JUCE_MAC
+        // A per-user (no sudo) install takes precedence over a system-wide one.
+        auto perUserResources = juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+                                    .getChildFile("Library/Application Support/Session Loops/PitchNet");
+        if (perUserResources.getChildFile("models").isDirectory())
+            return perUserResources;
 #endif
 #ifdef PITCHNET_SYSTEM_RESOURCES_DIR
         return juce::File(juce::String::fromUTF8(PITCHNET_SYSTEM_RESOURCES_DIR));

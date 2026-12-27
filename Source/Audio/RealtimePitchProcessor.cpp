@@ -22,16 +22,39 @@ void RealtimePitchProcessor::setProject(Project *proj) {
   {
     const juce::ScopedLock sl(bufferLock);
     project = proj;
+    hasSnapshotWaveform = false;
+    snapshotWaveform.reset();
+    snapshotSampleRate = 0;
+  }
+  invalidate();
+}
+
+void RealtimePitchProcessor::setAudioSnapshot(
+    const juce::AudioBuffer<float> &waveform, int srcSampleRate) {
+  std::shared_ptr<const juce::AudioBuffer<float>> copy;
+  if (waveform.getNumSamples() > 0 && waveform.getNumChannels() > 0 &&
+      srcSampleRate > 0) {
+    auto buf = std::make_shared<juce::AudioBuffer<float>>();
+    buf->makeCopyOf(waveform);
+    copy = std::move(buf);
+  }
+  {
+    const juce::ScopedLock sl(bufferLock);
+    project = nullptr;
+    snapshotWaveform = std::move(copy);
+    snapshotSampleRate = snapshotWaveform ? srcSampleRate : 0;
+    hasSnapshotWaveform = (snapshotWaveform != nullptr);
   }
   invalidate();
 }
 
 void RealtimePitchProcessor::prepareToPlay(double sr, int) {
-  const bool sampleRateChanged = !juce::approximatelyEqual(sampleRate, sr);
+  const double prevRate = sampleRate.load(std::memory_order_relaxed);
+  const bool sampleRateChanged = !juce::approximatelyEqual(prevRate, sr);
   bool hasProject = false;
   {
     const juce::ScopedLock sl(bufferLock);
-    hasProject = project != nullptr;
+    hasProject = project != nullptr || hasSnapshotWaveform;
     if (sampleRateChanged) {
       // A cache at the previous host rate cannot be played or crossfaded with
       // its replacement: their sample indices describe different times.
@@ -41,7 +64,7 @@ void RealtimePitchProcessor::prepareToPlay(double sr, int) {
       swapFadeRemaining = 0;
     }
   }
-  sampleRate = sr;
+  sampleRate.store(sr, std::memory_order_relaxed);
   position.store(0.0);
   readPosition = 0;
   readPositionValid = false;
@@ -67,7 +90,8 @@ bool RealtimePitchProcessor::processBlock(
       hostPos = *time;
       haveHostPos = true;
     } else if (auto seconds = posInfo->getTimeInSeconds()) {
-      hostPos = static_cast<juce::int64>(std::llround(*seconds * sampleRate));
+      hostPos = static_cast<juce::int64>(
+          std::llround(*seconds * sampleRate.load(std::memory_order_relaxed)));
       haveHostPos = true;
     }
   }
@@ -211,27 +235,38 @@ void RealtimePitchProcessor::invalidate() {
   // during playback cuts to the dry input and back.
   const auto generation = invalidateGeneration.fetch_add(1) + 1;
 
-  Project *proj = nullptr;
+  bool haveSource = false;
+  std::shared_ptr<const juce::AudioBuffer<float>> snapshotHandle;
   juce::AudioBuffer<float> waveformSnapshot;
   int srcSampleRate = 0;
 
   {
     const juce::ScopedLock sl(bufferLock);
-    proj = project;
-    if (proj) {
-      auto &audioData = proj->getAudioData();
+    if (hasSnapshotWaveform && snapshotWaveform != nullptr) {
+      haveSource = true;
+      snapshotHandle = snapshotWaveform;
+      srcSampleRate = snapshotSampleRate;
+    } else if (project != nullptr) {
+      haveSource = true;
+      auto &audioData = project->getAudioData();
       // What the take plays: the waveform, or a polyphonic take's (stereo)
       // render.
-      waveformSnapshot.makeCopyOf(proj->getPlaybackBuffer());
+      waveformSnapshot.makeCopyOf(project->getPlaybackBuffer());
       srcSampleRate = audioData.sampleRate;
     }
   }
 
-  // Safety check: verify waveform has valid dimensions before accessing
+  if (snapshotHandle != nullptr)
+    waveformSnapshot.makeCopyOf(*snapshotHandle);
+
+  // Safety check: verify waveform has valid dimensions and rates before accessing
   const int numSamples = waveformSnapshot.getNumSamples();
   const int numChannels = waveformSnapshot.getNumChannels();
+  const int dstSampleRate =
+      static_cast<int>(sampleRate.load(std::memory_order_relaxed));
 
-  if (!proj || numSamples <= 0 || numChannels <= 0) {
+  if (!haveSource || numSamples <= 0 || numChannels <= 0 ||
+      srcSampleRate <= 0 || dstSampleRate <= 0) {
     const juce::ScopedLock sl(bufferLock);
     ready.store(false);
     processedBuffer.setSize(0, 0);
@@ -243,9 +278,7 @@ void RealtimePitchProcessor::invalidate() {
   // Use the already-synthesized waveform from project (updated by
   // resynthesizeIncremental) This avoids duplicate synthesis and ensures
   // consistency with standalone mode
-  const int dstSampleRate = static_cast<int>(sampleRate);
-
-  if (srcSampleRate == dstSampleRate || srcSampleRate <= 0) {
+  if (srcSampleRate == dstSampleRate) {
     // No resampling needed
     const juce::ScopedLock sl(bufferLock);
     publishProcessedBuffer(std::move(waveformSnapshot));

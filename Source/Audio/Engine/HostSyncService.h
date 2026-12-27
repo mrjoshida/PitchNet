@@ -181,17 +181,17 @@ public:
     /**
      * Check if host is currently playing.
      */
-    bool isHostPlaying() const { return currentState.transport.isPlaying; }
+    bool isHostPlaying() const { return atomicState->isPlaying.load(std::memory_order_relaxed); }
 
     /**
      * Get current playback position in seconds.
      */
-    double getPositionSeconds() const { return currentState.position.timeInSeconds; }
+    double getPositionSeconds() const { return atomicState->positionSeconds.load(std::memory_order_relaxed); }
 
     /**
      * Get current tempo in BPM.
      */
-    double getTempoBpm() const { return currentState.tempo.bpm; }
+    double getTempoBpm() const { return atomicState->bpm.load(std::memory_order_relaxed); }
 
     // ========== UI Thread Methods ==========
 
@@ -275,15 +275,31 @@ private:
     // Current sync state (updated on audio thread)
     SyncState currentState;
 
-    // Atomic state for lock-free UI updates
+    // Atomic state for lock-free UI updates (seqlock-protected for tear-free snapshots)
     struct AtomicSyncState
     {
+        std::atomic<std::uint64_t> seq{0};
+        std::atomic<double> sampleRate{44100.0};
         std::atomic<double> positionSeconds{0.0};
+        std::atomic<juce::int64> timeInSamples{0};
+        std::atomic<double> ppqPosition{0.0};
+        std::atomic<double> ppqPositionOfLastBarStart{0.0};
+        std::atomic<int> barCount{0};
+        std::atomic<bool> hasTimeInSeconds{false};
+        std::atomic<bool> hasTimeInSamples{false};
+        std::atomic<bool> hasPpqPosition{false};
+        std::atomic<bool> hasPpqPositionOfLastBarStart{false};
+        std::atomic<bool> hasBarCount{false};
         std::atomic<double> bpm{120.0};
         std::atomic<int> timeSigNumerator{4};
         std::atomic<int> timeSigDenominator{4};
         std::atomic<bool> hasBpm{false};
         std::atomic<bool> hasTimeSignature{false};
+        std::atomic<double> loopStartPpq{0.0};
+        std::atomic<double> loopEndPpq{0.0};
+        std::atomic<double> loopStartSeconds{0.0};
+        std::atomic<double> loopEndSeconds{0.0};
+        std::atomic<bool> hasLoopPoints{false};
         std::atomic<bool> isPlaying{false};
         std::atomic<bool> isRecording{false};
         std::atomic<bool> isLooping{false};

@@ -22,6 +22,7 @@ public:
     ~RealtimePitchProcessor();
 
     void setProject(Project* proj);
+    void setAudioSnapshot(const juce::AudioBuffer<float>& waveform, int srcSampleRate);
     void prepareToPlay(double sampleRate, int samplesPerBlock);
 
     /**
@@ -52,7 +53,10 @@ private:
     void publishProcessedBuffer(juce::AudioBuffer<float>&& buffer);
 
     Project* project = nullptr;
-    double sampleRate = 44100.0;
+    std::shared_ptr<const juce::AudioBuffer<float>> snapshotWaveform;
+    int snapshotSampleRate = 0;
+    bool hasSnapshotWaveform = false;
+    std::atomic<double> sampleRate{44100.0};
 
     // Length of the ramp between an outgoing and an incoming cache. A
     // resynthesis commit that lands mid-playback used to drop straight to the

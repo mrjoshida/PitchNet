@@ -209,4 +209,14 @@ public:
    * formant shift are changed via host automation.
    */
   virtual void triggerResynthesis() = 0;
+
+  /**
+   * Called on the message thread after an external controller (such as the
+   * localhost IPC bridge) mutates the active project directly. Refreshes raw
+   * note pointers, pitch caches, panels, and undo/redo command states.
+   */
+  virtual void onExternalProjectMutation(bool noteListChanged) {
+    juce::ignoreUnused(noteListChanged);
+  }
+  virtual bool isInteractiveDragActive() const { return false; }
 };
