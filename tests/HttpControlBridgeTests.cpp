@@ -157,7 +157,7 @@ void invokeOnMessageThread(std::function<void()> fn)
         cv.notify_one();
     });
     std::unique_lock<std::mutex> lk(m);
-    cv.wait(lk, [&]() { return done; });
+    CHECK(cv.wait_for(lk, std::chrono::seconds(10), [&]() { return done; }));
 }
 
 void runServeFixtureMode(const juce::File& instancesDir, bool withStub)
@@ -974,6 +974,29 @@ void runAutomatedSuite()
         CHECK(static_cast<int>(offDesc.getProperty("note_count", 0)) == 1);
         offThreadBridge.stop();
         CHECK(!offThreadBridge.getDescriptorFile().existsAsFile());
+    }
+
+    // 16d. M7/M12: Off-message-thread destruction with rapid refreshDescriptorAsync()
+    for (int iter = 0; iter < 10; ++iter)
+    {
+        MockBridgeHost workerHost("Worker Destroy", 48000.0);
+        workerHost.project = std::make_unique<Project>();
+        populateTestProject(*workerHost.project, {64.0f});
+        auto workerBridge = std::make_unique<pitchnet::ipc::HttpControlBridge>(workerHost, tempDir);
+        CHECK(workerBridge->start());
+        const auto workerDescFile = workerBridge->getDescriptorFile();
+
+        std::atomic<bool> destroyed{false};
+        std::thread destroyer([&]() {
+            for (int j = 0; j < 25; ++j)
+                workerBridge->refreshDescriptorAsync();
+            workerBridge.reset();
+            destroyed.store(true);
+        });
+        runDispatchLoopUntilPredicate([&]() { return destroyed.load(); }, 10000);
+        destroyer.join();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(5);
+        CHECK(!workerDescFile.existsAsFile());
     }
 
 #if !JUCE_WINDOWS

@@ -362,6 +362,7 @@ void PitchNetPlaybackRenderer::prepareToPlay(
     docCtrl->ensureHeadlessPlaybackBinding();
     docCtrl->prepareDocumentPlayback(sampleRate, maxBlockSize);
     docCtrl->processPlaybackRegions(getPlaybackRegions(), sampleRate);
+    docCtrl->notifyRegisteredProcessorsDescriptorChanged();
   }
 
   // Readers and resampler slots for the regions assigned so far. Regions the
@@ -406,6 +407,8 @@ void PitchNetPlaybackRenderer::didAddPlaybackRegion(
     ARA::PlugIn::PlaybackRegion *playbackRegion) noexcept {
   ensureRenderResourcesFor(
       static_cast<juce::ARAPlaybackRegion *>(playbackRegion));
+  if (auto *docCtrl = getDocController())
+    docCtrl->notifyRegisteredProcessorsDescriptorChanged();
 }
 
 void PitchNetPlaybackRenderer::willRemovePlaybackRegion(
@@ -416,6 +419,8 @@ void PitchNetPlaybackRenderer::willRemovePlaybackRegion(
   auto *region = static_cast<juce::ARAPlaybackRegion *>(playbackRegion);
   rawResamplingStates.erase(region);
   processedResamplingStates.erase(region);
+  if (auto *docCtrl = getDocController())
+    docCtrl->notifyRegisteredProcessorsDescriptorChanged();
 }
 
 bool PitchNetPlaybackRenderer::renderProcessedRegions(
@@ -676,6 +681,8 @@ void PitchNetEditorRenderer::didAddPlaybackRegion(
   // Do not touch the reader map here: this call is allowed while rendering, so
   // processBlock() may be reading it right now. Defer to configure().
   asyncConfigCallback.startConfigure();
+  if (auto *docCtrl = getDocController())
+    docCtrl->notifyRegisteredProcessorsDescriptorChanged();
 }
 
 void PitchNetEditorRenderer::didAddRegionSequence(
@@ -684,6 +691,8 @@ void PitchNetEditorRenderer::didAddRegionSequence(
   if (sequence != nullptr && listenedRegionSequences.insert(sequence).second)
     sequence->addListener(this);
   asyncConfigCallback.startConfigure();
+  if (auto *docCtrl = getDocController())
+    docCtrl->notifyRegisteredProcessorsDescriptorChanged();
 }
 
 void PitchNetEditorRenderer::willRemoveRegionSequence(
@@ -691,6 +700,8 @@ void PitchNetEditorRenderer::willRemoveRegionSequence(
   auto *sequence = static_cast<juce::ARARegionSequence *>(regionSequence);
   if (sequence != nullptr && listenedRegionSequences.erase(sequence) > 0)
     sequence->removeListener(this);
+  if (auto *docCtrl = getDocController())
+    docCtrl->notifyRegisteredProcessorsDescriptorChanged();
 }
 
 void PitchNetEditorRenderer::didAddPlaybackRegionToRegionSequence(
@@ -1402,6 +1413,11 @@ void PitchNetDocumentController::restoreAraRegionProjectOrPend(
   if (regionKey.isEmpty() || data == nullptr || sizeInBytes == 0)
     return;
 
+  if (auto *processor = findProcessorOwningModification(regionKey)) {
+    processor->restoreAraRegionProject(regionKey, data, sizeInBytes);
+    return;
+  }
+
   if (auto *processor = getRegionCanvasProcessor()) {
     processor->restoreAraRegionProject(regionKey, data, sizeInBytes);
     return;
@@ -1484,6 +1500,120 @@ void PitchNetDocumentController::unregisterProcessor(
       registeredProcessors.end());
 }
 
+void PitchNetDocumentController::notifyRegisteredProcessorsDescriptorChanged() noexcept {
+  try {
+    const auto procs = snapshotRegisteredProcessors();
+    for (auto *p : procs)
+      if (p != nullptr && isProcessorRegistered(p))
+        p->refreshIpcDescriptorAsync();
+  } catch (...) {
+  }
+}
+
+int PitchNetDocumentController::processorOwnershipRank(
+    const PitchNetAudioProcessor *processor) const noexcept {
+  if (processor == nullptr)
+    return -1;
+  int rank = 0;
+  if (processor->hasEditorOpenAtomic())
+    rank += 100;
+  if (processor->isEditorView() || processor->isEditorRenderer())
+    rank += 20;
+  if (processor->hasCachedProjectAtomic())
+    rank += 10;
+  if (processor->isPlaybackRenderer())
+    rank += 1;
+  return rank;
+}
+
+bool PitchNetDocumentController::processorOwnsRegionOrSequence(
+    const PitchNetAudioProcessor *processor,
+    const juce::ARAPlaybackRegion *region) const {
+  if (processor == nullptr || region == nullptr)
+    return false;
+  auto *targetSeq = region->getRegionSequence();
+  if (auto *pr = processor->getPlaybackRenderer()) {
+    for (auto *r : pr->getPlaybackRegions<juce::ARAPlaybackRegion>()) {
+      if (r == region)
+        return true;
+      if (targetSeq != nullptr && r != nullptr &&
+          r->getRegionSequence() == targetSeq)
+        return true;
+    }
+  }
+  if (auto *er = processor->getEditorRenderer()) {
+    for (auto *r : er->getPlaybackRegions<juce::ARAPlaybackRegion>()) {
+      if (r == region)
+        return true;
+      if (targetSeq != nullptr && r != nullptr &&
+          r->getRegionSequence() == targetSeq)
+        return true;
+    }
+    if (targetSeq != nullptr) {
+      for (auto *seq : er->getRegionSequences<juce::ARARegionSequence>())
+        if (seq == targetSeq)
+          return true;
+    }
+  }
+  return false;
+}
+
+PitchNetAudioProcessor *
+PitchNetDocumentController::findProcessorOwningModification(
+    const juce::String &liveKey) const {
+  if (liveKey.isEmpty())
+    return nullptr;
+
+  if (auto *cached = findProcessorForModificationKey(liveKey))
+    return cached;
+
+  const auto procs = snapshotRegisteredProcessors();
+  PitchNetAudioProcessor *best = nullptr;
+  int bestRank = -1;
+  for (auto *p : procs) {
+    if (p == nullptr)
+      continue;
+    bool owns = false;
+    if (auto *pr = p->getPlaybackRenderer()) {
+      for (auto *r : pr->getPlaybackRegions<juce::ARAPlaybackRegion>())
+        if (r != nullptr && pitchnetRegionKey(*r) == liveKey) {
+          owns = true;
+          break;
+        }
+    }
+    if (!owns) {
+      if (auto *er = p->getEditorRenderer()) {
+        for (auto *r : er->getPlaybackRegions<juce::ARAPlaybackRegion>())
+          if (r != nullptr && pitchnetRegionKey(*r) == liveKey) {
+            owns = true;
+            break;
+          }
+        if (!owns) {
+          for (auto *seq : er->getRegionSequences<juce::ARARegionSequence>()) {
+            if (seq == nullptr)
+              continue;
+            for (auto *r : seq->getPlaybackRegions<juce::ARAPlaybackRegion>())
+              if (r != nullptr && pitchnetRegionKey(*r) == liveKey) {
+                owns = true;
+                break;
+              }
+            if (owns)
+              break;
+          }
+        }
+      }
+    }
+    if (!owns)
+      continue;
+    const int rank = processorOwnershipRank(p);
+    if (best == nullptr || rank > bestRank) {
+      best = p;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
 void PitchNetDocumentController::setOwningProcessor(
     PitchNetAudioProcessor *processor) {
   if (processor == nullptr) {
@@ -1496,15 +1626,27 @@ void PitchNetDocumentController::setOwningProcessor(
     return;
   }
 
+  bool becameOwner = false;
   {
     const juce::ScopedLock lock(registeredProcessorsLock);
     if (std::find(registeredProcessors.begin(), registeredProcessors.end(),
                   processor) == registeredProcessors.end())
       registeredProcessors.push_back(processor);
-    owningProcessor = processor;
+    const int incomingRank = processorOwnershipRank(processor);
+    const int currentRank =
+        (owningProcessor != nullptr && owningProcessor != processor)
+            ? processorOwnershipRank(owningProcessor)
+            : -1;
+    if (owningProcessor == nullptr || owningProcessor == processor ||
+        incomingRank > currentRank) {
+      owningProcessor = processor;
+      becameOwner = true;
+    }
   }
-  ensureHeadlessPlaybackBinding();
-  flushPendingAraRegionProjects();
+  if (becameOwner) {
+    ensureHeadlessPlaybackBinding();
+    flushPendingAraRegionProjects();
+  }
 }
 
 void PitchNetDocumentController::releaseOwningProcessor(
@@ -1518,28 +1660,14 @@ void PitchNetDocumentController::releaseOwningProcessor(
     if (owningProcessor != processor)
       return;
 
+    int bestRank = -1;
     for (auto *candidate : registeredProcessors) {
-      if (candidate != nullptr && candidate != processor &&
-          candidate->isPlaybackRenderer()) {
+      if (candidate == nullptr || candidate == processor)
+        continue;
+      const int rank = processorOwnershipRank(candidate);
+      if (replacement == nullptr || rank > bestRank) {
         replacement = candidate;
-        break;
-      }
-    }
-    if (replacement == nullptr) {
-      for (auto *candidate : registeredProcessors) {
-        if (candidate != nullptr && candidate != processor &&
-            candidate->getMainComponent() != nullptr) {
-          replacement = candidate;
-          break;
-        }
-      }
-    }
-    if (replacement == nullptr) {
-      for (auto *candidate : registeredProcessors) {
-        if (candidate != nullptr && candidate != processor) {
-          replacement = candidate;
-          break;
-        }
+        bestRank = rank;
       }
     }
     owningProcessor = replacement;
@@ -1623,10 +1751,10 @@ PitchNetDocumentController::findProcessorForModificationKey(
       }
       if (requireHydrated && p->araRegionProjectNeedsSourceHydration(liveKey))
         continue;
-      const auto serial = p->getAraCanvasEditSerial();
-      if (best == nullptr || serial > bestSerial) {
+      const auto epoch = p->getAraRegionEditEpoch(liveKey);
+      if (best == nullptr || epoch > bestSerial) {
         best = p;
-        bestSerial = serial;
+        bestSerial = epoch;
       }
     }
     return best;
@@ -1649,7 +1777,32 @@ PitchNetAudioProcessor *
 PitchNetDocumentController::findProcessorForRegion(
     const juce::ARAPlaybackRegion *region) const {
   if (region != nullptr) {
-    if (auto *p = findProcessorForModificationKey(pitchnetRegionKey(*region)))
+    const auto liveKey = pitchnetRegionKey(*region);
+    const auto procs = snapshotRegisteredProcessors();
+    PitchNetAudioProcessor *bestOwner = nullptr;
+    int bestOwnerRank = -1;
+    std::uint64_t bestOwnerEpoch = 0;
+    for (auto *p : procs) {
+      if (p == nullptr || !processorOwnsRegionOrSequence(p, region))
+        continue;
+      const auto epoch =
+          liveKey.isNotEmpty() ? p->getAraRegionEditEpoch(liveKey) : 0;
+      const int rank =
+          processorOwnershipRank(p) +
+          ((liveKey.isNotEmpty() && p->hasAraRegionProject(liveKey) &&
+            !p->araRegionProjectNeedsSourceHydration(liveKey))
+               ? 50
+               : 0);
+      if (bestOwner == nullptr || rank > bestOwnerRank ||
+          (rank == bestOwnerRank && epoch > bestOwnerEpoch)) {
+        bestOwner = p;
+        bestOwnerRank = rank;
+        bestOwnerEpoch = epoch;
+      }
+    }
+    if (bestOwner != nullptr)
+      return bestOwner;
+    if (auto *p = findProcessorForModificationKey(liveKey))
       return p;
   }
   return getRegionCanvasProcessor();
@@ -1683,7 +1836,9 @@ bool PitchNetDocumentController::restoreProjectStateToDocument(
   if (ProjectSerializer::fromBinaryArchive(*restoredProject, data,
                                            sizeInBytes)) {
     documentProjectSnapshot = std::move(restoredProject);
-    documentRealtimeProcessor.setProject(documentProjectSnapshot.get());
+    documentRealtimeProcessor.setAudioSnapshot(
+        documentProjectSnapshot->getPlaybackBuffer(),
+        documentProjectSnapshot->getAudioData().sampleRate);
     return true;
   }
 
@@ -1695,7 +1850,9 @@ bool PitchNetDocumentController::restoreProjectStateToDocument(
     return false;
 
   documentProjectSnapshot = std::move(restoredProject);
-  documentRealtimeProcessor.setProject(documentProjectSnapshot.get());
+  documentRealtimeProcessor.setAudioSnapshot(
+      documentProjectSnapshot->getPlaybackBuffer(),
+      documentProjectSnapshot->getAudioData().sampleRate);
   return true;
 }
 
@@ -1717,13 +1874,17 @@ void PitchNetDocumentController::prepareDocumentPlayback(double sampleRate,
                                                          int maxBlockSize) {
   documentRealtimeProcessor.prepareToPlay(sampleRate, maxBlockSize);
   if (documentProjectSnapshot)
-    documentRealtimeProcessor.setProject(documentProjectSnapshot.get());
+    documentRealtimeProcessor.setAudioSnapshot(
+        documentProjectSnapshot->getPlaybackBuffer(),
+        documentProjectSnapshot->getAudioData().sampleRate);
 }
 
 void PitchNetDocumentController::setDocumentProjectSnapshot(
     const Project &project, bool notifyHost) {
   documentProjectSnapshot = std::make_unique<Project>(project);
-  documentRealtimeProcessor.setProject(documentProjectSnapshot.get());
+  documentRealtimeProcessor.setAudioSnapshot(
+      documentProjectSnapshot->getPlaybackBuffer(),
+      documentProjectSnapshot->getAudioData().sampleRate);
   if (notifyHost)
     notifyAudioModificationContentChanged(true);
 }
@@ -2001,7 +2162,9 @@ void PitchNetDocumentController::didEnableAudioSourceSamplesAccess(
     if (auto *modification = currentPlaybackRegion->getAudioModification();
         modification != nullptr &&
         modification->getAudioSource() == audioSource) {
-      requestRegionCanvasAnalysis(currentPlaybackRegion);
+      if (auto *owner = findProcessorForRegion(currentPlaybackRegion);
+          owner != nullptr && processorOwnsRegionOrSequence(owner, currentPlaybackRegion))
+        requestRegionCanvasAnalysis(currentPlaybackRegion, owner);
     }
   }
 }

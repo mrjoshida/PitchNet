@@ -156,6 +156,8 @@ if(ARA_AVAILABLE)
 endif()
 target_link_libraries(ProcessorIpcTests PRIVATE PitchNetPlugin pitchnet_ipc pitchnet_ui pitchnet_core)
 target_compile_features(ProcessorIpcTests PRIVATE cxx_std_17)
+math(EXPR _pitchnet_version_code
+    "(${PROJECT_VERSION_MAJOR} << 16) + (${PROJECT_VERSION_MINOR} << 8) + ${PROJECT_VERSION_PATCH}")
 target_compile_definitions(ProcessorIpcTests PRIVATE
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_APPLICATION_NAME_STRING="${PITCHNET_PRODUCT_NAME}"
@@ -164,8 +166,7 @@ target_compile_definitions(ProcessorIpcTests PRIVATE
     JucePlugin_Manufacturer="Session Loops"
     JucePlugin_ManufacturerCode=0x534c5053
     JucePlugin_PluginCode=0x50544531
-    JucePlugin_Version=${PROJECT_VERSION}
-    JucePlugin_VersionCode=0x10005
+    JucePlugin_VersionCode=${_pitchnet_version_code}
     JucePlugin_VersionString="${PROJECT_VERSION}"
     JucePlugin_Desc="${PITCHNET_PRODUCT_NAME}"
     JucePlugin_IsSynth=0
@@ -184,7 +185,7 @@ if(APPLE AND ONNXRUNTIME_LIBRARY)
     set_target_properties(ProcessorIpcTests PROPERTIES BUILD_RPATH "${_pitchnet_ort_dir}")
     # OnnxRuntime.cpp loads ../Frameworks/libonnxruntime.dylib relative to the binary parent dir.
     add_custom_command(TARGET ProcessorIpcTests POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/Frameworks"
-        COMMAND ${CMAKE_COMMAND} -E create_symlink "${ONNXRUNTIME_LIBRARY}" "${CMAKE_BINARY_DIR}/Frameworks/libonnxruntime.dylib")
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ProcessorIpcTests>/../Frameworks"
+        COMMAND ${CMAKE_COMMAND} -E create_symlink "${ONNXRUNTIME_LIBRARY}" "$<TARGET_FILE_DIR:ProcessorIpcTests>/../Frameworks/libonnxruntime.dylib")
 endif()
 add_test(NAME ProcessorIpcTests COMMAND ProcessorIpcTests)

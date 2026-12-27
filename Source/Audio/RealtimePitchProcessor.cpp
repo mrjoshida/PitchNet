@@ -22,6 +22,22 @@ void RealtimePitchProcessor::setProject(Project *proj) {
   {
     const juce::ScopedLock sl(bufferLock);
     project = proj;
+    hasSnapshotWaveform = false;
+    snapshotWaveform.setSize(0, 0);
+    snapshotSampleRate = 0;
+  }
+  invalidate();
+}
+
+void RealtimePitchProcessor::setAudioSnapshot(
+    const juce::AudioBuffer<float> &waveform, int srcSampleRate) {
+  {
+    const juce::ScopedLock sl(bufferLock);
+    project = nullptr;
+    snapshotWaveform.makeCopyOf(waveform);
+    snapshotSampleRate = srcSampleRate;
+    hasSnapshotWaveform = snapshotWaveform.getNumSamples() > 0 &&
+                          snapshotWaveform.getNumChannels() > 0;
   }
   invalidate();
 }
@@ -31,7 +47,7 @@ void RealtimePitchProcessor::prepareToPlay(double sr, int) {
   bool hasProject = false;
   {
     const juce::ScopedLock sl(bufferLock);
-    hasProject = project != nullptr;
+    hasProject = project != nullptr || hasSnapshotWaveform;
     if (sampleRateChanged) {
       // A cache at the previous host rate cannot be played or crossfaded with
       // its replacement: their sample indices describe different times.
@@ -211,18 +227,22 @@ void RealtimePitchProcessor::invalidate() {
   // during playback cuts to the dry input and back.
   const auto generation = invalidateGeneration.fetch_add(1) + 1;
 
-  Project *proj = nullptr;
+  bool haveSource = false;
   juce::AudioBuffer<float> waveformSnapshot;
   int srcSampleRate = 0;
 
   {
     const juce::ScopedLock sl(bufferLock);
-    proj = project;
-    if (proj) {
-      auto &audioData = proj->getAudioData();
+    if (hasSnapshotWaveform) {
+      haveSource = true;
+      waveformSnapshot.makeCopyOf(snapshotWaveform);
+      srcSampleRate = snapshotSampleRate;
+    } else if (project != nullptr) {
+      haveSource = true;
+      auto &audioData = project->getAudioData();
       // What the take plays: the waveform, or a polyphonic take's (stereo)
       // render.
-      waveformSnapshot.makeCopyOf(proj->getPlaybackBuffer());
+      waveformSnapshot.makeCopyOf(project->getPlaybackBuffer());
       srcSampleRate = audioData.sampleRate;
     }
   }
@@ -231,7 +251,7 @@ void RealtimePitchProcessor::invalidate() {
   const int numSamples = waveformSnapshot.getNumSamples();
   const int numChannels = waveformSnapshot.getNumChannels();
 
-  if (!proj || numSamples <= 0 || numChannels <= 0) {
+  if (!haveSource || numSamples <= 0 || numChannels <= 0) {
     const juce::ScopedLock sl(bufferLock);
     ready.store(false);
     processedBuffer.setSize(0, 0);

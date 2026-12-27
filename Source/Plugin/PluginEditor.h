@@ -52,6 +52,7 @@ private:
 
 #if JucePlugin_Enable_ARA
     bool syncInitialARASelectionFromHost();
+    std::vector<juce::ARARegionSequence*> resolveInstanceRegionSequences(juce::ARADocument* document) const;
     juce::ARARegionSequence* resolveInstanceRegionSequence(juce::ARADocument* document) const;
     // Regions this plugin instance can edit, newest host state each call:
     // the renderer's assignment when the host made one, otherwise whatever the

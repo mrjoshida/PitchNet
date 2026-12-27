@@ -278,12 +278,27 @@ private:
     // Atomic state for lock-free UI updates
     struct AtomicSyncState
     {
+        std::atomic<double> sampleRate{44100.0};
         std::atomic<double> positionSeconds{0.0};
+        std::atomic<juce::int64> timeInSamples{0};
+        std::atomic<double> ppqPosition{0.0};
+        std::atomic<double> ppqPositionOfLastBarStart{0.0};
+        std::atomic<int> barCount{0};
+        std::atomic<bool> hasTimeInSeconds{false};
+        std::atomic<bool> hasTimeInSamples{false};
+        std::atomic<bool> hasPpqPosition{false};
+        std::atomic<bool> hasPpqPositionOfLastBarStart{false};
+        std::atomic<bool> hasBarCount{false};
         std::atomic<double> bpm{120.0};
         std::atomic<int> timeSigNumerator{4};
         std::atomic<int> timeSigDenominator{4};
         std::atomic<bool> hasBpm{false};
         std::atomic<bool> hasTimeSignature{false};
+        std::atomic<double> loopStartPpq{0.0};
+        std::atomic<double> loopEndPpq{0.0};
+        std::atomic<double> loopStartSeconds{0.0};
+        std::atomic<double> loopEndSeconds{0.0};
+        std::atomic<bool> hasLoopPoints{false};
         std::atomic<bool> isPlaying{false};
         std::atomic<bool> isRecording{false};
         std::atomic<bool> isLooping{false};

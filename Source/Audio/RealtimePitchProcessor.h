@@ -22,6 +22,7 @@ public:
     ~RealtimePitchProcessor();
 
     void setProject(Project* proj);
+    void setAudioSnapshot(const juce::AudioBuffer<float>& waveform, int srcSampleRate);
     void prepareToPlay(double sampleRate, int samplesPerBlock);
 
     /**
@@ -52,6 +53,9 @@ private:
     void publishProcessedBuffer(juce::AudioBuffer<float>&& buffer);
 
     Project* project = nullptr;
+    juce::AudioBuffer<float> snapshotWaveform;
+    int snapshotSampleRate = 0;
+    bool hasSnapshotWaveform = false;
     double sampleRate = 44100.0;
 
     // Length of the ramp between an outgoing and an incoming cache. A

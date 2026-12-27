@@ -302,7 +302,7 @@ int main()
         CHECK(ok.load());
 
         // H1: Unhydrated project shell (empty melSpectrogram) must reject edits with 409
-        // without wiping audioData.f0, and report has_project == false and note_count == 0.
+        // without wiping audioData.f0, and report has_project == false and note_count == 3.
         auto unhydrated = makeSyntheticProject();
         unhydrated.getAudioData().melSpectrogram.clear();
         const auto savedF0Size = unhydrated.getAudioData().f0.size();
@@ -511,6 +511,46 @@ int main()
     // Destructor must remove the descriptor file cleanly.
     CHECK(!descriptorFile.existsAsFile());
     tempDir.deleteRecursively();
+
+    // Verify RealtimePitchProcessor::setAudioSnapshot(), HostSyncService::getCurrentState(),
+    // and monotonic PitchNetAudioProcessor::nextAraEditEpoch().
+    {
+        RealtimePitchProcessor rt;
+        rt.prepareToPlay(48000.0, 256);
+        juce::AudioBuffer<float> snap(1, 256);
+        snap.clear();
+        snap.setSample(0, 0, 0.25f);
+        rt.setAudioSnapshot(snap, 48000);
+        CHECK(rt.isReady());
+
+        HostSyncService sync;
+        juce::AudioPlayHead::PositionInfo pos;
+        pos.setBpm(132.0);
+        pos.setTimeSignature(juce::AudioPlayHead::TimeSignature{6, 8});
+        pos.setTimeInSeconds(3.5);
+        pos.setTimeInSamples(168000);
+        pos.setPpqPosition(7.7);
+        pos.setPpqPositionOfLastBarStart(6.0);
+        pos.setBarCount(2);
+        pos.setIsPlaying(true);
+        pos.setIsLooping(true);
+        pos.setLoopPoints(juce::AudioPlayHead::LoopPoints{4.0, 12.0});
+        sync.updateFromPositionInfo(pos, 48000.0);
+        const auto s = sync.getCurrentState();
+        CHECK(std::abs(s.sampleRate - 48000.0) < 0.01);
+        CHECK(s.transport.isPlaying && s.transport.isLooping);
+        CHECK(s.position.hasTimeInSeconds && std::abs(s.position.timeInSeconds - 3.5) < 0.001);
+        CHECK(s.position.hasTimeInSamples && s.position.timeInSamples == 168000);
+        CHECK(s.position.hasPpqPosition && std::abs(s.position.ppqPosition - 7.7) < 0.001);
+        CHECK(s.position.hasBarCount && s.position.barCount == 2);
+        CHECK(s.tempo.hasBpm && std::abs(s.tempo.bpm - 132.0) < 0.001);
+        CHECK(s.tempo.hasTimeSignature && s.tempo.timeSigNumerator == 6 && s.tempo.timeSigDenominator == 8);
+        CHECK(s.loop.hasLoopPoints && s.loop.isLoopEnabled && std::abs(s.loop.loopStartPpq - 4.0) < 0.001);
+
+        const auto e1 = PitchNetAudioProcessor::nextAraEditEpoch();
+        const auto e2 = PitchNetAudioProcessor::nextAraEditEpoch();
+        CHECK(e2 > e1);
+    }
 
     std::cout << "ProcessorIpcTests passed!\n";
     return 0;

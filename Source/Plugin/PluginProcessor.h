@@ -197,8 +197,31 @@ public:
   // the binding lives with the processor (not the editor) so ARA playback keeps
   // working headlessly after the editor closes; the processor clears it in its
   // destructor when the realtime processor actually goes away.
+  bool hasEditorOpenAtomic() const noexcept {
+    return atomicHasEditor.load(std::memory_order_relaxed);
+  }
+  bool hasCachedProjectAtomic() const noexcept {
+    return atomicHasCachedProject.load(std::memory_order_relaxed);
+  }
+  void refreshAtomicHasCachedProject() noexcept;
+  void updateHeadlessAudioSnapshot(const Project *project);
   void setAraDocumentController(PitchNetDocumentController *dc);
   void detachAraDocumentController(PitchNetDocumentController *dc) noexcept;
+  void refreshIpcDescriptorAsync();
+  static std::uint64_t nextAraEditEpoch() noexcept {
+    static std::atomic<std::uint64_t> epoch{1};
+    return epoch.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::uint64_t getAraRegionEditEpoch(const juce::String &key) const noexcept {
+    const auto it = araRegions.find(key);
+    return it != araRegions.end() ? it->second.lastEditEpoch : 0;
+  }
+  bool hasAnyAraRegionProject() const noexcept {
+    for (const auto &entry : araRegions)
+      if (entry.second.project != nullptr)
+        return true;
+    return false;
+  }
 
   // ARA bind hook: runs when the host binds this instance to ARA, including
   // when a saved project is loaded with the UI closed. Establishes the
@@ -522,6 +545,7 @@ private:
 
   struct AraRegionState {
     std::uint64_t revision = 0;
+    std::uint64_t lastEditEpoch = 0;
     std::unique_ptr<Project> project;
     std::unique_ptr<PitchUndoManager> undoManager;
 
@@ -691,6 +715,14 @@ private:
   friend class pitchnet::ipc::ProcessorIpcBridge;
   mutable juce::SpinLock hostTrackNameLock;
   juce::String hostTrackName;
+  std::atomic<bool> atomicHasEditor{false};
+  std::atomic<bool> atomicHasCachedProject{false};
+  struct HeadlessAudioSnapshot {
+    juce::AudioBuffer<float> waveform;
+    int sampleRate = 0;
+  };
+  mutable juce::CriticalSection headlessAudioSnapshotLock;
+  std::shared_ptr<const HeadlessAudioSnapshot> headlessAudioSnapshot;
   std::unique_ptr<pitchnet::ipc::ProcessorIpcBridge> ipcBridge;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PitchNetAudioProcessor)

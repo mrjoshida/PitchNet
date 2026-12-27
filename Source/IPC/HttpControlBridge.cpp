@@ -228,8 +228,7 @@ HttpControlBridge::HttpControlBridge(IpcBridgeHost& hostIn,
       instancesDir(std::move(instancesDirectory)),
       descriptorFile(instancesDir.getChildFile(uuid + ".json")),
       deferInitialPublish(deferInitialDescriptorPublish),
-      refresherTarget(std::make_shared<RefresherTarget>()),
-      descriptorRefresher(refresherTarget)
+      refresherTarget(std::make_shared<RefresherTarget>())
 {
     refresherTarget->owner = this;
 }
@@ -238,7 +237,6 @@ HttpControlBridge::~HttpControlBridge()
 {
     stop();
     refresherTarget->alive.store(false);
-    descriptorRefresher.cancel();
     {
         std::lock_guard<std::mutex> execLock(refresherTarget->execMutex);
         refresherTarget->owner = nullptr;
@@ -404,7 +402,7 @@ bool HttpControlBridge::start()
     }
     else
     {
-        descriptorRefresher.trigger();
+        scheduleDescriptorRefresh();
     }
 
     return true;
@@ -412,8 +410,6 @@ bool HttpControlBridge::start()
 
 void HttpControlBridge::stop()
 {
-    descriptorRefresher.cancel();
-
     const bool wasRunning = running.exchange(false);
     std::shared_ptr<SharedState> state;
     {
@@ -488,11 +484,32 @@ void HttpControlBridge::refreshDescriptor()
     writeDescriptorAtomic(captureMetadata(true));
 }
 
+void HttpControlBridge::scheduleDescriptorRefresh()
+{
+    auto target = refresherTarget;
+    if (!target || !target->alive.load())
+        return;
+    if (target->pending.exchange(true))
+        return;
+    if (juce::MessageManager::getInstanceWithoutCreating() == nullptr)
+    {
+        target->pending.store(false);
+        return;
+    }
+    juce::MessageManager::callAsync([target]() {
+        target->pending.store(false);
+        std::lock_guard<std::mutex> execLock(target->execMutex);
+        if (!target->alive.load() || target->owner == nullptr)
+            return;
+        target->owner->handleDescriptorRefresh();
+    });
+}
+
 void HttpControlBridge::refreshDescriptorAsync()
 {
     if (!running.load() || !refresherTarget->alive.load())
         return;
-    descriptorRefresher.trigger();
+    scheduleDescriptorRefresh();
 }
 
 void HttpControlBridge::handleDescriptorRefresh()

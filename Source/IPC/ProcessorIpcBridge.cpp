@@ -185,7 +185,7 @@ bool ProcessorIpcBridge::isActiveProjectHydratedForEditing() const
     auto* project = const_cast<ProcessorIpcBridge*>(this)->getActiveProject();
     if (project == nullptr)
         return false;
-    if (project->isPolyphonic())
+    if (project->isPolyphonic() || project->getPendingPolyphonicRestore() != nullptr)
         return project->getPolyphonicTake() != nullptr;
     const auto& audio = project->getAudioData();
     return audio.getNumFrames() > 0 &&
@@ -227,7 +227,7 @@ juce::StringArray ProcessorIpcBridge::getAraRoles() const
 
 bool ProcessorIpcBridge::hasEditorOpen() const
 {
-    return processor.mainComponent != nullptr;
+    return processor.hasEditorOpenAtomic();
 }
 
 bool ProcessorIpcBridge::hasAnyHydratedProject() const
@@ -248,7 +248,9 @@ bool ProcessorIpcBridge::hasAnyHydratedProject() const
         if (processor.araRegionProjectNeedsSourceHydration(entry.first))
             continue;
         const auto& audio = entry.second.project->getAudioData();
-        const bool isHydrated = entry.second.project->isPolyphonic()
+        const bool isHydrated =
+            (entry.second.project->isPolyphonic() ||
+             entry.second.project->getPendingPolyphonicRestore() != nullptr)
             ? (entry.second.project->getPolyphonicTake() != nullptr)
             : (audio.getNumFrames() > 0 &&
                audio.waveform.getNumSamples() > 0 &&
@@ -421,16 +423,22 @@ void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged,
         if (isActiveRegion)
         {
             ++processor.araCanvasEditSerial;
+            if (auto it = processor.araRegions.find(ownerRegionKey);
+                it != processor.araRegions.end())
+                it->second.lastEditEpoch = PitchNetAudioProcessor::nextAraEditEpoch();
             processor.stampActiveRegionSpan(project);
             if (&project != processor.araAnalysisProjectSnapshot.get())
             {
-                if (processor.araAnalysisProjectSnapshot != nullptr)
-                    *processor.araAnalysisProjectSnapshot = project;
-                else
-                    processor.araAnalysisProjectSnapshot = std::make_unique<Project>(project);
+                processor.araAnalysisProjectSnapshot = std::make_unique<Project>(project);
             }
+            processor.updateHeadlessAudioSnapshot(processor.araAnalysisProjectSnapshot.get());
             processor.invalidateAraAnalysisProjectJson();
             processor.publishPersistentProjectSnapshot(project);
+        }
+        else if (auto it = processor.araRegions.find(ownerRegionKey);
+                 it != processor.araRegions.end())
+        {
+            it->second.lastEditEpoch = PitchNetAudioProcessor::nextAraEditEpoch();
         }
 
         if (ownerMod != nullptr)
@@ -527,6 +535,9 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
         {
             return {false, {}, "ARA region is already analyzed; partial region re-analysis requires Spec 3."};
         }
+
+        if (processor.araDocumentController == nullptr)
+            return {false, {}, "ARA document controller is unavailable."};
 
         processor.araDocumentController->requestRegionCanvasAnalysis(targetRegion, &processor);
         return {true, "ara_reanalysis_triggered", {}};
