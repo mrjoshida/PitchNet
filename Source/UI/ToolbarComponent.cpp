@@ -52,6 +52,7 @@ ToolbarComponent::ToolbarComponent()
     addAndMakeVisible(pitchDrawingModeButton);
     addAndMakeVisible(timingModeButton);
     addAndMakeVisible(followButton);
+    addChildComponent(referenceTrackButton);
     addAndMakeVisible(scaleSelectionButton);
     addAndMakeVisible(quantizeButton);
     addChildComponent(noteAssignButton); // polyphonic takes only
@@ -105,6 +106,25 @@ ToolbarComponent::ToolbarComponent()
             onScaleModePreviewChanged(mode);
     };
     scaleSelectionButton.onPreferredWidthChanged = [this]
+    {
+        resized();
+    };
+    referenceTrackButton.onTrackToggled = [this](const juce::String& id, bool selected)
+    {
+        if (onReferenceTrackToggled)
+            onReferenceTrackToggled(id, selected);
+    };
+    referenceTrackButton.onShowIntervalBadgesChanged = [this](bool show)
+    {
+        if (onGhostIntervalBadgesChanged)
+            onGhostIntervalBadgesChanged(show);
+    };
+    referenceTrackButton.onClearAll = [this]()
+    {
+        if (onReferenceTracksCleared)
+            onReferenceTracksCleared();
+    };
+    referenceTrackButton.onPreferredWidthChanged = [this]
     {
         resized();
     };
@@ -363,6 +383,31 @@ void ToolbarComponent::resized()
     else
     {
         assignCapsuleBounds = {};
+    }
+    if (referenceTracksAvailable)
+    {
+        const int centerRightEdge = assignCapsuleBounds.isEmpty()
+                                        ? toolContainerBounds.getRight()
+                                        : assignCapsuleBounds.getRight();
+        const int maxRight = scaleSelectionButton.getX() - 8;
+        const int available = maxRight - (centerRightEdge + 6);
+        if (available < 44)
+        {
+            referenceTrackButton.setVisible(false);
+        }
+        else
+        {
+            referenceTrackButton.setVisible(true);
+            referenceTrackButton.setCompactLabel(available < 86, false);
+            const int refW = juce::jmin(available, referenceTrackButton.getPreferredWidth());
+            referenceTrackButton.setBounds(maxRight - refW,
+                                           capsuleY + (capsuleH - 26) / 2,
+                                           refW, 26);
+        }
+    }
+    else
+    {
+        referenceTrackButton.setVisible(false);
     }
     candidateSlider.setVisible(assigning);
     int editToolX = modeArea.getX() + editToolPad;
@@ -783,6 +828,34 @@ void ToolbarComponent::setTrackViewMode(bool track)
     scaleSelectionButton.setProjectKeyScope(!pluginMode || track);
     trackViewButton.setToggleState(track, juce::dontSendNotification);
     refreshTrackViewTooltip();
+}
+
+void ToolbarComponent::setReferenceTracksAvailable(bool available)
+{
+    if (referenceTracksAvailable == available)
+        return;
+    referenceTracksAvailable = available;
+    referenceTrackButton.setVisible(available);
+    resized();
+    repaint();
+}
+
+void ToolbarComponent::updateReferenceTracks(
+    std::vector<std::shared_ptr<const pitchnet::ghost::SharedTrackSnapshot>> siblings)
+{
+    referenceTrackButton.setSiblings(std::move(siblings));
+    resized();
+}
+
+void ToolbarComponent::setSelectedReferenceTracks(std::set<juce::String> selectedIds)
+{
+    referenceTrackButton.setSelectedIds(std::move(selectedIds));
+    resized();
+}
+
+void ToolbarComponent::setShowGhostIntervalBadges(bool show)
+{
+    referenceTrackButton.setShowIntervalBadges(show);
 }
 
 void ToolbarComponent::refreshTrackViewTooltip()

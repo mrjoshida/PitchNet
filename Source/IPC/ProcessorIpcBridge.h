@@ -29,6 +29,7 @@ public:
     const juce::File& getDescriptorFile() const noexcept;
 
     // IpcBridgeHost
+    juce::String getInstanceUuid() const override;
     juce::String getTrackName() const override;
     juce::String getPluginFormat() const override;
     double getSampleRate() const override;

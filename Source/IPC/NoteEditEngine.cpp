@@ -2,6 +2,7 @@
 
 #include "../Audio/BreathSibilanceDetector.h"
 #include "../Audio/ProjectGain.h"
+#include "../Models/SharedNoteSummaryBus.h"
 #include "../UI/PianoRoll/NoteSplitter.h"
 #include "../Undo/GainEditAction.h"
 #include "../Undo/NoteActions.h"
@@ -673,6 +674,23 @@ juce::var NoteEditEngine::buildStateJson(const IpcBridgeHost& host, const Projec
     obj->setProperty("has_editor", host.hasEditorOpen());
     obj->setProperty("has_project", project != nullptr && host.isActiveProjectHydratedForEditing());
     obj->setProperty("note_count", countNonRestNotes(project));
+
+    juce::Array<juce::var> refTracksArray;
+    const auto siblings =
+        pitchnet::ghost::SharedNoteSummaryBus::getInstance().getSiblingSnapshots(
+            host.getInstanceUuid());
+    for (const auto& snap : siblings)
+    {
+        if (!snap || snap->isStub)
+            continue;
+        auto refObj = std::make_unique<juce::DynamicObject>();
+        refObj->setProperty("uuid", snap->instanceId);
+        refObj->setProperty("track_name", snap->trackName);
+        refObj->setProperty("note_count", static_cast<int>(snap->notes.size()));
+        refObj->setProperty("revision", static_cast<juce::int64>(snap->revision));
+        refTracksArray.add(juce::var(refObj.release()));
+    }
+    obj->setProperty("reference_tracks", juce::var(refTracksArray));
     return juce::var(obj.release());
 }
 

@@ -244,13 +244,31 @@ bool writeTextFilePosixNoFollow(const juce::File& dir,
 }
 #endif
 
+bool isSafeUuidFilenameStem(const juce::String& stem)
+{
+    if (stem.isEmpty() || stem.length() > 128)
+        return false;
+    for (int i = 0; i < stem.length(); ++i)
+    {
+        const auto ch = stem[i];
+        const bool ok = (ch >= 'a' && ch <= 'z') ||
+                        (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') ||
+                        ch == '-';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 HttpControlBridge::HttpControlBridge(IpcBridgeHost& hostIn,
                                      juce::File instancesDirectory,
-                                     bool deferInitialDescriptorPublish)
+                                     bool deferInitialDescriptorPublish,
+                                     juce::String customUuid)
     : host(hostIn),
-      uuid(juce::Uuid().toDashedString()),
+      uuid(isSafeUuidFilenameStem(customUuid) ? std::move(customUuid) : juce::Uuid().toDashedString()),
       instancesDir(std::move(instancesDirectory)),
       descriptorFile(instancesDir.getChildFile(uuid + ".json")),
       deferInitialPublish(deferInitialDescriptorPublish),

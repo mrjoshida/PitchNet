@@ -15,7 +15,10 @@ namespace pitchnet::ipc
 ProcessorIpcBridge::ProcessorIpcBridge(PitchNetAudioProcessor& processorIn)
     : processor(processorIn),
       bridge(std::make_unique<HttpControlBridge>(
-          *this, getDefaultInstancesDir(), /*deferInitialDescriptorPublish=*/true))
+          *this,
+          getDefaultInstancesDir(),
+          /*deferInitialDescriptorPublish=*/true,
+          processorIn.getInstanceUuid()))
 {
 }
 
@@ -56,6 +59,11 @@ const juce::File& ProcessorIpcBridge::getDescriptorFile() const noexcept
 {
     static const juce::File kEmpty;
     return bridge ? bridge->getDescriptorFile() : kEmpty;
+}
+
+juce::String ProcessorIpcBridge::getInstanceUuid() const
+{
+    return processor.getInstanceUuid();
 }
 
 juce::String ProcessorIpcBridge::getTrackName() const
@@ -384,6 +392,7 @@ void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged,
             processor.requestPluginProjectRender(project);
         else
             processor.mainComponent->bindRealtimeProcessor(processor.realtimeProcessor);
+        processor.publishGhostNoteSummary();
         return;
     }
 
@@ -502,6 +511,7 @@ void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged,
                             juce::ARAContentUpdateScopes::samplesAreAffected(), true);
             }
         }
+        processor.publishGhostNoteSummary();
         return;
     }
 #endif
@@ -514,6 +524,7 @@ void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged,
         processor.bindRealtimeProcessorHeadless();
     else
         processor.mainComponent->bindRealtimeProcessor(processor.realtimeProcessor);
+    processor.publishGhostNoteSummary();
 }
 
 CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSample,

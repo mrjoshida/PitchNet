@@ -5,9 +5,11 @@
 #include "../Audio/Polyphonic/PolyChords.h"
 #include <functional>
 #include <memory>
+#include <set>
 #include <vector>
 
 class Project;
+namespace pitchnet::ghost { class SharedNoteSummaryBus; }
 struct AnalysisModeState;
 class Vocoder;
 class RealtimePitchProcessor;
@@ -219,4 +221,23 @@ public:
     juce::ignoreUnused(noteListChanged);
   }
   virtual bool isInteractiveDragActive() const { return false; }
+
+  // Multi-instance ghost-note overlay (Spec 2).
+  virtual void setReferenceTrackContext(
+      const juce::String& selfInstanceId,
+      pitchnet::ghost::SharedNoteSummaryBus* bus,
+      const std::set<juce::String>& selectedIds,
+      bool showIntervalBadges)
+  {
+    juce::ignoreUnused(selfInstanceId, bus, selectedIds, showIntervalBadges);
+  }
+  virtual void setOnReferenceTrackSettingsChanged(
+      std::function<void(const std::set<juce::String>&, bool)> callback)
+  {
+    juce::ignoreUnused(callback);
+  }
+  virtual void setOnGhostSummaryNeedsPublish(std::function<void()> callback)
+  {
+    juce::ignoreUnused(callback);
+  }
 };

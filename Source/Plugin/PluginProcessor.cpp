@@ -312,6 +312,8 @@ PitchNetAudioProcessor::PitchNetAudioProcessor()
   araRegistration->processor = this;
 #endif
   captureTakeLauncher.callback = [this] { handleCaptureTakeLauncher(); };
+  ghostPublishTarget = std::make_shared<GhostPublishTarget>();
+  ghostPublishTarget->owner = this;
   ipcBridge = std::make_unique<pitchnet::ipc::ProcessorIpcBridge>(*this);
   ipcBridge->start();
   CAPTURE_DIAG("processor created this=" + CAPTURE_DIAG_ID(this) + " host=" +
@@ -332,12 +334,40 @@ const juce::String PitchNetAudioProcessor::getName() const {
 
 void PitchNetAudioProcessor::updateTrackProperties(
     const TrackProperties &properties) {
-  if (properties.name.has_value()) {
+  juce::String nameCopy;
+  std::optional<juce::Colour> colourCopy;
+  bool changed = false;
+  if (properties.name.has_value() || properties.colourARGB.has_value()) {
+    bool nameChanged = false;
+    bool colourChanged = false;
     {
       const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
-      hostTrackName = *properties.name;
+      if (properties.name.has_value() && hostTrackName != *properties.name) {
+        hostTrackName = *properties.name;
+        nameChanged = true;
+      }
+      if (properties.colourARGB.has_value()) {
+        const juce::Colour col(*properties.colourARGB);
+        const std::optional<juce::Colour> nextColour =
+            col.getAlpha() > 0 ? std::optional<juce::Colour>(col.withAlpha(1.0f))
+                               : std::nullopt;
+        if (hostTrackColour != nextColour) {
+          hostTrackColour = nextColour;
+          colourChanged = true;
+        }
+      }
+      nameCopy = hostTrackName;
+      colourCopy = hostTrackColour;
+      changed = nameChanged || colourChanged;
     }
-    if (ipcBridge)
+    if (changed) {
+      const bool hadSnapshot =
+          pitchnet::ghost::SharedNoteSummaryBus::getInstance().updateTrackMetadata(
+              instanceUuid, nameCopy, colourCopy);
+      if (!hadSnapshot || (nameChanged && nameCopy.isEmpty()))
+        publishGhostNoteSummaryAsync();
+    }
+    if (nameChanged && ipcBridge)
       ipcBridge->refreshDescriptorAsync();
   }
 }
@@ -1693,6 +1723,7 @@ void PitchNetAudioProcessor::finishCapturePolyphonicRestore(
     else if (araAnalysisProjectSnapshot)
       requestPluginProjectRender(*araAnalysisProjectSnapshot);
   }
+  publishGhostNoteSummary();
 }
 
 void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
@@ -1998,6 +2029,7 @@ void PitchNetAudioProcessor::requestCapturedAudioAnalysis(
         }
         if (ipcBridge)
           ipcBridge->refreshDescriptorAsync();
+        publishGhostNoteSummary();
       },
       std::move(captureOptions));
 }
@@ -2410,6 +2442,7 @@ void PitchNetAudioProcessor::updateProjectStateFromEditor(
 #endif
   if (ipcBridge)
     ipcBridge->refreshDescriptorAsync();
+  publishGhostNoteSummary();
 }
 
 #if JucePlugin_Enable_ARA
@@ -2718,6 +2751,7 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
     if (!isPlaybackRenderer())
 #endif
       realtimeProcessor.waitForPendingUpdate();
+    publishGhostNoteSummary();
     return true;
   }
 
@@ -2750,6 +2784,7 @@ bool PitchNetAudioProcessor::restorePersistentProjectState(
   if (!isPlaybackRenderer())
 #endif
     realtimeProcessor.waitForPendingUpdate();
+  publishGhostNoteSummary();
 
   return true;
 }
@@ -3029,6 +3064,7 @@ void PitchNetAudioProcessor::setStateInformation(const void *data,
 #endif
     if (mainComponent)
       mainComponent->bindUndoManager(undoManager.get());
+    removeGhostNoteSummary();
     if (ipcBridge)
       ipcBridge->refreshDescriptorAsync();
   };
@@ -3266,6 +3302,7 @@ void PitchNetAudioProcessor::installAraRegionProject(
     updateActiveAraRegionProperties(region);
     showAraRegionProjectIfActive(key);
   }
+  publishGhostNoteSummary();
 }
 
 void PitchNetAudioProcessor::setActiveAraRegion(
@@ -3406,6 +3443,7 @@ void PitchNetAudioProcessor::setActiveAraRegion(
   }
   if (ipcBridge)
     ipcBridge->refreshDescriptorAsync();
+  publishGhostNoteSummary();
 }
 
 std::pair<double, double>
@@ -3489,6 +3527,7 @@ void PitchNetAudioProcessor::updateActiveAraRegionProperties(
              it != araRegions.end() && it->second.project) {
     stampRegionSpanInModificationTime(*it->second.project, region);
   }
+  publishGhostNoteSummaryAsync();
 }
 
 bool PitchNetAudioProcessor::isAraCanvasWorkerRunning() const {
@@ -4024,6 +4063,7 @@ void PitchNetAudioProcessor::startAraRegionAnalysis(
           mainComponent->hideAnalysisProgress();
         if (ipcBridge)
           ipcBridge->refreshDescriptorAsync();
+        publishGhostNoteSummary();
       },
       std::move(options));
 }
@@ -4050,6 +4090,7 @@ void PitchNetAudioProcessor::releaseAraModificationCanvas(
   activeRegionKey.clear();
   activeRegionSelector.clear();
   canvasShowsActiveAraRegion = false;
+  removeGhostNoteSummary();
   if (ipcBridge)
     ipcBridge->refreshDescriptorAsync();
 }
@@ -4427,6 +4468,8 @@ void PitchNetAudioProcessor::finishPolyphonicAraRestore(
       component->repaint();
   if (polyphonicRenderAfterRestore.erase(regionKey) > 0 && onCanvas)
     requestPluginProjectRender(*project);
+  if (regionKey == activeRegionKey)
+    publishGhostNoteSummary();
 }
 
 bool PitchNetAudioProcessor::araRegionProjectAppearsToCover(
@@ -4574,6 +4617,7 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
       }
       if (ipcBridge)
         ipcBridge->refreshDescriptorAsync();
+      publishGhostNoteSummary();
       return;
     }
 
@@ -4594,6 +4638,7 @@ void PitchNetAudioProcessor::restoreAraRegionProject(const juce::String &regionK
     }
     if (ipcBridge)
       ipcBridge->refreshDescriptorAsync();
+    publishGhostNoteSummary();
   };
 
   auto project = std::make_unique<Project>();
@@ -4633,6 +4678,146 @@ void PitchNetAudioProcessor::adoptMacroParameters(Project &project) {
 void PitchNetAudioProcessor::refreshIpcDescriptorAsync() {
   if (ipcBridge)
     ipcBridge->refreshDescriptorAsync();
+}
+
+std::set<juce::String>
+PitchNetAudioProcessor::getSelectedReferenceTrackIds() const {
+  return selectedReferenceTrackIds;
+}
+
+void PitchNetAudioProcessor::setReferenceTrackSettings(
+    std::set<juce::String> selectedIds, bool showIntervalBadges) {
+  selectedReferenceTrackIds = std::move(selectedIds);
+  showGhostIntervalBadges = showIntervalBadges;
+}
+
+void PitchNetAudioProcessor::removeGhostNoteSummary() {
+  pitchnet::ghost::SharedNoteSummaryBus::getInstance().removeInstance(
+      instanceUuid);
+}
+
+void PitchNetAudioProcessor::publishGhostNoteSummaryAsync() {
+  std::shared_ptr<GhostPublishTarget> target;
+  {
+    const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+    target = ghostPublishTarget;
+  }
+  if (!target || !target->alive.load(std::memory_order_acquire))
+    return;
+  if (target->pending.exchange(true, std::memory_order_acq_rel))
+    return;
+  auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+  if (mm == nullptr) {
+    target->pending.store(false, std::memory_order_release);
+    return;
+  }
+  bool dispatched = false;
+  try {
+    dispatched = juce::MessageManager::callAsync([target]() {
+      std::lock_guard<std::mutex> execLock(target->execMutex);
+      target->pending.store(false, std::memory_order_release);
+      if (!target->alive.load(std::memory_order_acquire) ||
+          target->owner == nullptr)
+        return;
+      target->owner->publishGhostNoteSummary();
+    });
+  } catch (...) {
+    dispatched = false;
+  }
+  if (!dispatched)
+    target->pending.store(false, std::memory_order_release);
+}
+
+void PitchNetAudioProcessor::publishGhostNoteSummary() {
+  if (!ghostPublishTarget ||
+      !ghostPublishTarget->alive.load(std::memory_order_acquire))
+    return;
+
+#if JucePlugin_Enable_ARA
+  const bool isStub =
+      isBoundToARA() && isPlaybackRenderer() && !isEditorRenderer() &&
+      !isEditorView() && !hasEditorOpenAtomic() && !hasHydratedProjectAtomic();
+  if (isStub) {
+    removeGhostNoteSummary();
+    return;
+  }
+#endif
+
+  const Project *project = nullptr;
+  double timelineOffsetSeconds = 0.0;
+  std::optional<std::pair<double, double>> clipHostSpan;
+#if JucePlugin_Enable_ARA
+  const bool nonRegionFallback =
+      mainComponent != nullptr && mainComponent->getProject() != nullptr &&
+      !canvasShowsActiveAraRegion;
+#endif
+
+  if (mainComponent != nullptr && mainComponent->getProject() != nullptr) {
+    project = mainComponent->getProject();
+#if JucePlugin_Enable_ARA
+    if (!nonRegionFallback && activeRegionKey.isNotEmpty() &&
+        araRegionProjectNeedsSourceHydration(activeRegionKey)) {
+      project = nullptr;
+    }
+#endif
+  }
+#if JucePlugin_Enable_ARA
+  else if (araDocumentController != nullptr || activeRegionKey.isNotEmpty()) {
+    if (!regionCanvasAnalysisPending.load() && activeRegionKey.isNotEmpty() &&
+        !araRegionProjectNeedsSourceHydration(activeRegionKey)) {
+      if (const auto it = araRegions.find(activeRegionKey);
+          it != araRegions.end() && it->second.project != nullptr)
+        project = it->second.project.get();
+    }
+  }
+#endif
+  else {
+    project = araAnalysisProjectSnapshot.get();
+  }
+
+  if (project == nullptr) {
+    removeGhostNoteSummary();
+    return;
+  }
+
+  const auto &audio = project->getAudioData();
+  const bool hydrated =
+      (project->isPolyphonic() || project->getPendingPolyphonicRestore() != nullptr)
+          ? (project->getPolyphonicTake() != nullptr &&
+             audio.waveform.getNumSamples() > 0 &&
+             audio.originalWaveform.getNumSamples() > 0)
+          : (audio.getNumFrames() > 0 &&
+             audio.waveform.getNumSamples() > 0 &&
+             audio.originalWaveform.getNumSamples() > 0);
+  if (!hydrated) {
+    removeGhostNoteSummary();
+    return;
+  }
+
+#if JucePlugin_Enable_ARA
+  if (!nonRegionFallback && activeModification != nullptr) {
+    const auto span = activeRegionSpanInModificationTime();
+    timelineOffsetSeconds = activeRegionStartSeconds - span.first;
+    if (activeRegionEndSeconds > activeRegionStartSeconds)
+      clipHostSpan = {activeRegionStartSeconds, activeRegionEndSeconds};
+  }
+#endif
+
+  juce::String trackName;
+  std::optional<juce::Colour> trackColour;
+  {
+    const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+    trackName = hostTrackName;
+    trackColour = hostTrackColour;
+  }
+  if (trackName.isEmpty())
+    trackName = project->getName().isNotEmpty() ? project->getName() : "PitchNet";
+
+  auto snapshot = pitchnet::ghost::buildTrackSnapshotFromProject(
+      *project, instanceUuid, trackName, timelineOffsetSeconds, trackColour, false,
+      clipHostSpan);
+  pitchnet::ghost::SharedNoteSummaryBus::getInstance().publishSnapshot(
+      std::move(snapshot));
 }
 
 void PitchNetAudioProcessor::detachAraDocumentController(
@@ -4703,6 +4888,20 @@ void PitchNetAudioProcessor::didBindToARA() noexcept {
 }
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
+  {
+    std::shared_ptr<GhostPublishTarget> target;
+    {
+      const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+      target = ghostPublishTarget;
+    }
+    if (target) {
+      target->alive.store(false, std::memory_order_release);
+      std::lock_guard<std::mutex> execLock(target->execMutex);
+      target->owner = nullptr;
+    }
+  }
+  removeGhostNoteSummary();
+
   // Detach from the shared ARA document controller BEFORE tearing down ipcBridge
   // or worker members so concurrent controller lookups/callbacks cannot race
   // against a half-destroyed processor.
@@ -4755,6 +4954,19 @@ void PitchNetAudioProcessor::publishPersistentProjectSnapshot(
     const Project &) {}
 
 PitchNetAudioProcessor::~PitchNetAudioProcessor() {
+  {
+    std::shared_ptr<GhostPublishTarget> target;
+    {
+      const juce::SpinLock::ScopedLockType lock(hostTrackNameLock);
+      target = ghostPublishTarget;
+    }
+    if (target) {
+      target->alive.store(false, std::memory_order_release);
+      std::lock_guard<std::mutex> execLock(target->execMutex);
+      target->owner = nullptr;
+    }
+  }
+  removeGhostNoteSummary();
   ipcBridge.reset();
   captureTakeLauncher.cancelPendingUpdate();
   captureTakeLauncher.callback = nullptr;
