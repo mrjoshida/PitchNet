@@ -478,9 +478,16 @@ int main()
                         "/capture/regions",
                         "{\"start_sample\":5000000,\"end_sample\":5001000}",
                         "application/json");
+                    auto capTooBig = cli.Post(
+                        "/capture/regions",
+                        "{\"start_sample\":0,\"end_sample\":20000000}",
+                        "application/json");
+                    const auto capOorVar = capOor != nullptr ? parseJson(capOor->body) : juce::var();
                     auto nAfter = cli.Get("/notes");
                     hlOk.store(e2 != nullptr && e2->status == 200 &&
-                               capOor != nullptr && capOor->status == 409 &&
+                               capOor != nullptr && capOor->status == 200 &&
+                               capOorVar.getProperty("mode", "").toString() == "capture_armed" &&
+                               capTooBig != nullptr && capTooBig->status == 409 &&
                                nAfter != nullptr && nAfter->status == 200 &&
                                static_cast<int>(parseJson(nAfter->body).getArray()->getReference(0).getProperty("midi_note", 0)) == 72);
                 hlDone.store(true);
@@ -909,6 +916,260 @@ int main()
         harmEd.reset();
         harmProc.reset();
         ghostDir.deleteRecursively();
+    }
+
+    // Spec 3 E2E: headless non-ARA multi-region capture, sparse playback, save/reload, and POST /capture/regions
+    {
+        struct MockPlayHead final : juce::AudioPlayHead
+        {
+            juce::int64 samplePos = 0;
+            bool playing = false;
+            double sr = 48000.0;
+            juce::Optional<PositionInfo> getPosition() const override
+            {
+                PositionInfo info;
+                info.setIsPlaying(playing);
+                info.setTimeInSamples(samplePos);
+                info.setTimeInSeconds(static_cast<double>(samplePos) / sr);
+                info.setBpm(120.0);
+                return info;
+            }
+        };
+
+        struct EnvGuard
+        {
+            std::optional<std::string> prev;
+            explicit EnvGuard(const juce::File& dir)
+            {
+                if (const char* cur = std::getenv("PITCHNET_IPC_DIR"))
+                    prev = std::string(cur);
+#if JUCE_WINDOWS
+                ::_putenv_s("PITCHNET_IPC_DIR", dir.getFullPathName().toRawUTF8());
+#else
+                ::setenv("PITCHNET_IPC_DIR", dir.getFullPathName().toRawUTF8(), 1);
+#endif
+            }
+            ~EnvGuard()
+            {
+#if JUCE_WINDOWS
+                if (prev.has_value())
+                    ::_putenv_s("PITCHNET_IPC_DIR", prev->c_str());
+                else
+                    ::_putenv_s("PITCHNET_IPC_DIR", "");
+#else
+                if (prev.has_value())
+                    ::setenv("PITCHNET_IPC_DIR", prev->c_str(), 1);
+                else
+                    ::unsetenv("PITCHNET_IPC_DIR");
+#endif
+            }
+        };
+
+        const auto capDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                .getChildFile("pitchnet_spec3_ipc_" + juce::Uuid().toDashedString());
+        capDir.createDirectory();
+        EnvGuard envGuard(capDir);
+
+        auto proc = std::make_unique<PitchNetAudioProcessor>();
+        MockPlayHead playHead;
+        proc->setPlayHead(&playHead);
+        proc->prepareToPlay(48000.0, 512);
+        juce::AudioProcessor::TrackProperties tp;
+        tp.name = "Spec3 Bus";
+        proc->updateTrackProperties(tp);
+
+        waitOnMessageThread([&]() {
+            return capDir.findChildFiles(juce::File::findFiles, false, "*.json").size() == 1;
+        }, 5000);
+        const auto descFile = capDir.findChildFiles(juce::File::findFiles, false, "*.json").getFirst();
+        const int port = static_cast<int>(parseJson(descFile.loadFileAsString().toStdString()).getProperty("port", 0));
+        CHECK(port > 0);
+
+        auto postCapture = [&](juce::int64 s, juce::int64 e, int& outStatus, juce::String& outMode) {
+            std::atomic<bool> done{false};
+            std::thread t([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                const std::string body = "{\"start_sample\":" + std::to_string(s) +
+                                         ",\"end_sample\":" + std::to_string(e) + "}";
+                auto r = cli.Post("/capture/regions", body, "application/json");
+                outStatus = r ? r->status : -1;
+                if (r && r->status == 200)
+                    outMode = parseJson(r->body).getProperty("mode", "").toString();
+                done.store(true);
+            });
+            waitOnMessageThread([&]() { return done.load(); }, 10000);
+            t.join();
+        };
+
+        auto pumpTransport = [&](juce::int64 start, juce::int64 end, float amp) {
+            constexpr int kBlock = 512;
+            juce::AudioBuffer<float> buf(2, kBlock);
+            juce::MidiBuffer midi;
+            playHead.playing = true;
+            for (juce::int64 p = start; p < end; p += kBlock)
+            {
+                playHead.samplePos = p;
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < kBlock; ++i)
+                        buf.setSample(ch, i, amp * std::sin(2.0f * 3.14159265f * 220.0f *
+                                                             static_cast<float>(p + i) / 48000.0f));
+                proc->processBlock(buf, midi);
+            }
+            playHead.playing = false;
+            proc->processBlock(buf, midi);
+        };
+
+        // 1. Arm Region 1 [48000, 96000) and play [0, 120000)
+        int status = 0;
+        juce::String mode;
+        postCapture(48000, 96000, status, mode);
+        CHECK(status == 200 && mode == "capture_armed");
+        pumpTransport(0, 120000, 0.3f);
+        // Pump message thread to drain finalized Region 1 capture.
+        waitOnMessageThread([&]() {
+            std::atomic<bool> ok{false};
+            std::atomic<bool> done{false};
+            std::thread t([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                auto st = cli.Get("/state");
+                if (st && st->status == 200)
+                {
+                    const auto j = parseJson(st->body);
+                    const auto crVar = j.getProperty("capture_regions", juce::var());
+                    const auto* arr = crVar.getArray();
+                    ok.store(arr != nullptr && arr->size() == 1 &&
+                             static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1)) == 48000 &&
+                             static_cast<juce::int64>(arr->getReference(0).getProperty("end_sample", -1)) == 96000);
+                }
+                done.store(true);
+            });
+            while (!done.load())
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            t.join();
+            return ok.load();
+        }, 5000);
+
+        // 2. Arm Region 2 [480000, 528000) and play [460000, 550000)
+        postCapture(480000, 528000, status, mode);
+        CHECK(status == 200 && mode == "capture_armed");
+        pumpTransport(460000, 550000, 0.5f);
+
+        int regionCount = 0;
+        juce::int64 r1Start = -1, r1End = -1, r2Start = -1, r2End = -1;
+        waitOnMessageThread([&]() {
+            std::atomic<bool> done{false};
+            std::thread t([&]() {
+                httplib::Client cli("127.0.0.1", port);
+                auto st = cli.Get("/state");
+                if (st && st->status == 200)
+                {
+                    const auto j = parseJson(st->body);
+                    regionCount = static_cast<int>(j.getProperty("region_count", 0));
+                    const auto crVar = j.getProperty("capture_regions", juce::var());
+                    const auto* arr = crVar.getArray();
+                    if (arr != nullptr && arr->size() == 2)
+                    {
+                        r1Start = static_cast<juce::int64>(arr->getReference(0).getProperty("start_sample", -1));
+                        r1End = static_cast<juce::int64>(arr->getReference(0).getProperty("end_sample", -1));
+                        r2Start = static_cast<juce::int64>(arr->getReference(1).getProperty("start_sample", -1));
+                        r2End = static_cast<juce::int64>(arr->getReference(1).getProperty("end_sample", -1));
+                    }
+                }
+                done.store(true);
+            });
+            while (!done.load())
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+            t.join();
+            return regionCount == 2 && r1Start == 48000 && r1End == 96000 &&
+                   r2Start == 480000 && r2End == 528000;
+        }, 5000);
+        CHECK(regionCount == 2);
+        CHECK(r1Start == 48000 && r1End == 96000);
+        CHECK(r2Start == 480000 && r2End == 528000);
+
+        // 3. Verify sparse playback: dry passthrough in gap [200000, 200512), captured signal in Region 1 & Region 2
+        {
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            playHead.playing = true;
+            playHead.samplePos = 200000;
+            buf.clear();
+            for (int i = 0; i < 512; ++i)
+            {
+                buf.setSample(0, i, 0.123f);
+                buf.setSample(1, i, 0.123f);
+            }
+            proc->processBlock(buf, midi);
+            CHECK(std::abs(buf.getSample(0, 256) - 0.123f) < 1e-5f);
+
+            playHead.samplePos = 60000;
+            buf.clear();
+            proc->processBlock(buf, midi);
+            CHECK(buf.getMagnitude(0, 512) > 0.15f);
+
+            playHead.samplePos = 490000;
+            buf.clear();
+            proc->processBlock(buf, midi);
+            CHECK(buf.getMagnitude(0, 512) > 0.25f);
+        }
+
+        // 4. Re-trigger POST /capture/regions on existing Region 1 -> reanalysis_triggered
+        postCapture(48000, 96000, status, mode);
+        CHECK(status == 200 && mode == "reanalysis_triggered");
+
+        // 5. Save & reload state into a fresh processor -> restores both sparse regions and playback
+        juce::MemoryBlock savedState;
+        proc->getStateInformation(savedState);
+        proc.reset();
+
+        auto reloaded = std::make_unique<PitchNetAudioProcessor>();
+        MockPlayHead playHead2;
+        reloaded->setPlayHead(&playHead2);
+        reloaded->prepareToPlay(48000.0, 512);
+        reloaded->setStateInformation(savedState.getData(), static_cast<int>(savedState.getSize()));
+
+        waitOnMessageThread([&]() {
+            return capDir.findChildFiles(juce::File::findFiles, false, "*.json").size() == 1;
+        }, 5000);
+        const auto descFile2 = capDir.findChildFiles(juce::File::findFiles, false, "*.json").getFirst();
+        const int port2 = static_cast<int>(parseJson(descFile2.loadFileAsString().toStdString()).getProperty("port", 0));
+        CHECK(port2 > 0);
+
+        int reloadedCount = 0;
+        std::atomic<bool> st2Done{false};
+        std::thread st2Thread([&]() {
+            httplib::Client cli("127.0.0.1", port2);
+            auto st = cli.Get("/state");
+            if (st && st->status == 200)
+                reloadedCount = static_cast<int>(parseJson(st->body).getProperty("region_count", 0));
+            st2Done.store(true);
+        });
+        waitOnMessageThread([&]() { return st2Done.load(); }, 5000);
+        st2Thread.join();
+        CHECK(reloadedCount == 2);
+
+        // Reloaded playback still serves Region 2 audio and passes dry through gap
+        {
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            playHead2.playing = true;
+            playHead2.samplePos = 200000;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 512; ++i)
+                    buf.setSample(ch, i, -0.222f);
+            reloaded->processBlock(buf, midi);
+            CHECK(std::abs(buf.getSample(0, 256) - (-0.222f)) < 1e-5f);
+
+            playHead2.samplePos = 490000;
+            buf.clear();
+            reloaded->processBlock(buf, midi);
+            CHECK(buf.getMagnitude(0, 512) > 0.25f);
+        }
+
+        reloaded.reset();
+        capDir.deleteRecursively();
     }
 
     std::cout << "ProcessorIpcTests passed!\n";

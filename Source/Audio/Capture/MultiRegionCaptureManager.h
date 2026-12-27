@@ -1,0 +1,254 @@
+#pragma once
+
+#include "../../JuceHeader.h"
+
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <utility>
+#include <vector>
+
+class Project;
+
+namespace pitchnet::capture
+{
+
+enum class CaptureState
+{
+    Idle,
+    WaitingForAudio,
+    Capturing,
+    Complete
+};
+
+struct CaptureRegion
+{
+    std::int64_t startSample = 0;
+    double sampleRate = 44100.0;
+    juce::AudioBuffer<float> rawAudio;
+    std::int64_t validSamples = 0;
+    juce::AudioBuffer<float> processedAudio;
+    bool dirty = true;
+    std::uint64_t generation = 1;
+
+    std::int64_t numSamples() const noexcept { return validSamples; }
+    std::int64_t endSample() const noexcept { return startSample + validSamples; }
+    double startSeconds() const noexcept
+    {
+        return sampleRate > 0.0 ? static_cast<double>(startSample) / sampleRate : 0.0;
+    }
+    double endSeconds() const noexcept
+    {
+        return sampleRate > 0.0 ? static_cast<double>(endSample()) / sampleRate : 0.0;
+    }
+    bool hasProcessedAudio() const noexcept
+    {
+        return processedAudio.getNumSamples() > 0 && processedAudio.getNumChannels() > 0;
+    }
+};
+
+struct RegionSnapshot
+{
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    double startSeconds = 0.0;
+    double endSeconds = 0.0;
+    double sampleRate = 44100.0;
+    bool dirty = false;
+    bool hasProcessed = false;
+    std::uint64_t generation = 0;
+};
+
+struct DirtyRegionWorkItem
+{
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    double sampleRate = 44100.0;
+    std::uint64_t generation = 0;
+    juce::AudioBuffer<float> rawAudio;
+};
+
+struct DrainedChunk
+{
+    std::int64_t hostStartSample = 0;
+    juce::AudioBuffer<float> audio;
+    double sampleRate = 44100.0;
+};
+
+struct PlaybackSlice
+{
+    std::int64_t startSample = 0;
+    std::int64_t endSample = 0;
+    juce::AudioBuffer<float> audio;
+};
+
+struct SparsePlaybackTimeline
+{
+    double sampleRate = 44100.0;
+    std::vector<PlaybackSlice> slices;
+};
+
+/**
+ * Sparse, host-timeline-indexed multi-region capture manager for non-ARA workflows.
+ *
+ * Threading contract:
+ * - processCaptureBlock() and processPlaybackBlock() are audio-thread safe:
+ *   zero heap allocations, zero mutexes, zero spinlocks, zero I/O.
+ * - prepare() is lifecycle-only (must not run concurrently with processBlock).
+ * - All region-map mutations, draining, analysis dispatch, and serialization
+ *   run on the message/non-audio thread guarded by regionsMutex.
+ */
+class MultiRegionCaptureManager
+{
+public:
+    static constexpr std::uint32_t kMultiRegionCaptureMagic = 0x504E4D52u; // PNMR
+    static constexpr int kMultiRegionCaptureVersion = 1;
+    static constexpr int kDefaultMaxCaptureSeconds = 300;
+    static constexpr int kEdgeFadeSamples = 16;
+    static constexpr int kMinSamplesForEdgeFade = 64;
+    static constexpr std::int64_t kMaxSerializedRegions = 4096;
+
+    MultiRegionCaptureManager();
+    ~MultiRegionCaptureManager();
+
+    // Lifecycle setup (message/host lifecycle thread; not concurrent with processBlock).
+    void prepare(double sampleRate,
+                 int numChannels,
+                 int maxBlockSize,
+                 int maxCaptureSeconds = kDefaultMaxCaptureSeconds,
+                 double ringSeconds = 4.0);
+
+    // Capture arming/disarming (message thread safe even while processBlock runs).
+    void armCapture();
+    bool armCaptureRange(std::int64_t startSample, std::int64_t endSample);
+    std::optional<std::pair<std::int64_t, std::int64_t>> getArmedTargetRange() const noexcept;
+    void stopCapture();
+
+    // Audio-thread capture handoff (lock-free, allocation-free).
+    void processCaptureBlock(const juce::AudioBuffer<float>& input,
+                             bool hostIsPlaying,
+                             std::optional<std::int64_t> hostSamplePosition = std::nullopt) noexcept;
+    bool shouldFinalize() const noexcept { return shouldFinalizeFlag.load(std::memory_order_acquire); }
+    bool consumeDrainNotification() noexcept { return drainNotified.exchange(false, std::memory_order_acq_rel); }
+    bool finalizeCapture() noexcept;
+    bool wasLastArmTargetedRange() const noexcept { return lastArmWasTargetedRange.load(std::memory_order_acquire); }
+
+    // Audio-thread sparse playback (lock-free, allocation-free; output must be pre-sized).
+    bool processPlaybackBlock(const juce::AudioBuffer<float>& input,
+                              juce::AudioBuffer<float>& output,
+                              const juce::AudioPlayHead::PositionInfo* posInfo) noexcept;
+    bool hasPlaybackSnapshot() const noexcept
+    {
+        return activePlaybackPtr.load(std::memory_order_acquire) != nullptr;
+    }
+
+    // Message-thread draining, region storage, and playback snapshot publishing.
+    int drainCapturedChunks(std::vector<DrainedChunk>* outChunks = nullptr);
+    bool ingestRegionAudio(std::int64_t startSample,
+                           const juce::AudioBuffer<float>& audio,
+                           double sampleRate,
+                           bool markDirty = true);
+    std::vector<DirtyRegionWorkItem> getDirtyRegions(double minSecondsToKeep = 0.0);
+    bool markRegionClean(std::int64_t startSample, std::uint64_t expectedGeneration);
+    int markRangeDirty(std::int64_t startSample, std::int64_t endSample);
+    bool hasRegionIntersecting(std::int64_t startSample, std::int64_t endSample) const;
+    bool setRegionProcessedAudio(std::int64_t startSample,
+                                 const juce::AudioBuffer<float>& processed,
+                                 double processedRate);
+    void syncProcessedAudioFromProject(const Project& project);
+    void publishPlaybackSnapshot(double hostSampleRate);
+
+    // Inspection & maintenance.
+    std::vector<RegionSnapshot> getRegionSnapshots() const;
+    size_t getRegionCount() const;
+    std::vector<std::pair<double, double>> getPlaybackRegionRangesSeconds() const;
+    std::uint64_t getContentRevision() const noexcept { return contentRevision.load(std::memory_order_acquire); }
+    double getSampleRate() const noexcept { return captureSampleRateAtomic.load(std::memory_order_acquire); }
+    CaptureState getState() const noexcept { return state.load(std::memory_order_acquire); }
+    std::uint64_t getDroppedBlockCount() const noexcept { return droppedBlocks.load(std::memory_order_relaxed); }
+    std::int64_t getTotalCapturedSamples() const;
+    std::int64_t getMaxTotalCapturedSamples() const noexcept
+    {
+        return maxTotalCapturedSamples.load(std::memory_order_acquire);
+    }
+    void clearAllRegions();
+    void reclaimRetiredSnapshots();
+
+    // Bounds-checked binary trailer persistence.
+    bool serializeRegions(juce::OutputStream& out) const;
+    bool deserializeRegions(juce::InputStream& in);
+
+    void setMaxCaptureSeconds(int seconds);
+
+private:
+    struct ChunkDesc
+    {
+        std::int64_t hostStartSample = 0;
+        int numSamples = 0;
+        int numChannels = 0;
+        std::uint64_t generation = 0;
+    };
+
+    bool ingestSamplesLocked(std::int64_t hostStartSample,
+                             const juce::AudioBuffer<float>& audio,
+                             double sampleRate,
+                             bool markDirty);
+    std::int64_t computeTotalSamplesLocked() const noexcept;
+    void writeToFifoAudioThread(const juce::AudioBuffer<float>& input,
+                                int srcOffset,
+                                int numSamples,
+                                std::int64_t hostStartSample,
+                                std::uint64_t gen) noexcept;
+    void drainFifoLocked(std::vector<DrainedChunk>* outChunks, bool discardAll);
+
+    static constexpr int kDescRingCapacity = 4096;
+    static constexpr double kMaxTimelineHours = 24.0;
+
+    std::atomic<CaptureState> state{CaptureState::Idle};
+    std::atomic<bool> shouldFinalizeFlag{false};
+    std::atomic<bool> drainNotified{false};
+    std::atomic<std::uint64_t> activeGeneration{1};
+    std::atomic<bool> targetRangeActive{false};
+    std::atomic<bool> lastArmWasTargetedRange{false};
+    std::atomic<std::int64_t> targetStartSample{0};
+    std::atomic<std::int64_t> targetEndSample{0};
+    std::atomic<double> captureSampleRateAtomic{44100.0};
+    std::atomic<int> maxCaptureSecondsConfig{kDefaultMaxCaptureSeconds};
+    std::atomic<std::int64_t> maxTotalCapturedSamples{static_cast<std::int64_t>(44100) * kDefaultMaxCaptureSeconds};
+    std::atomic<std::uint64_t> contentRevision{0};
+    std::atomic<std::uint64_t> droppedBlocks{0};
+
+    // Audio-thread-only tracking cursors.
+    std::optional<std::int64_t> audioExpectedHostPos;
+    std::int64_t audioFallbackCursor = 0;
+    std::uint64_t audioObservedGeneration = 0;
+    std::int64_t playbackReadPosition = 0;
+    bool playbackReadPositionValid = false;
+
+    // Lock-free SPSC rings allocated exclusively in prepare().
+    juce::AbstractFifo sampleFifo{1};
+    juce::AudioBuffer<float> sampleRing;
+    juce::AbstractFifo descFifo{1};
+    std::vector<ChunkDesc> descRing;
+    int preparedChannels = 0;
+    double captureSampleRate = 44100.0;
+
+    // Sparse region map protected by regionsMutex (never acquired on the audio thread).
+    mutable std::mutex regionsMutex;
+    std::map<std::int64_t, CaptureRegion> regions;
+    std::uint64_t nextRegionGeneration = 1;
+
+    // Lock-free playback snapshot publication with safe deferred reclamation.
+    mutable std::mutex publishMutex;
+    std::shared_ptr<const SparsePlaybackTimeline> currentSnapshot;
+    std::vector<std::shared_ptr<const SparsePlaybackTimeline>> retiredSnapshots;
+    std::atomic<const SparsePlaybackTimeline*> activePlaybackPtr{nullptr};
+    std::atomic<int> audioInFlight{0};
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MultiRegionCaptureManager)
+};
+
+} // namespace pitchnet::capture

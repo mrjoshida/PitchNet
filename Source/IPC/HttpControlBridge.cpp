@@ -919,6 +919,7 @@ void HttpControlBridge::registerRoutes(httplib::Server& srv, int)
             payload->setProperty("mode", cap.mode);
             payload->setProperty("start_sample", startSample);
             payload->setProperty("end_sample", endSample);
+            payload->setProperty("region_count", host.getRegionCount());
             return {200, juce::var(payload.release())};
         });
         writeJsonResponse(res, result.statusCode, result.body);

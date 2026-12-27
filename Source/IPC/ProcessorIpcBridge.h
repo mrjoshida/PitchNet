@@ -36,6 +36,7 @@ public:
     double getBpm() const override;
     double getPlayheadSec() const override;
     int getRegionCount() const override;
+    std::vector<CaptureRegionInfo> getCaptureRegions() const override;
     double getTimelineOffsetSeconds() const override;
     bool isInteractiveDragActive() const override;
     bool isActiveProjectHydratedForEditing() const override;

@@ -1,0 +1,304 @@
+#include "../Source/Audio/Capture/MultiRegionCaptureManager.h"
+#include "TestAssert.h"
+
+#include <atomic>
+#include <cmath>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+juce::AudioBuffer<float> makeConstantBlock(int channels, int samples, float value)
+{
+    juce::AudioBuffer<float> buf(channels, samples);
+    for (int ch = 0; ch < channels; ++ch)
+        for (int i = 0; i < samples; ++i)
+            buf.setSample(ch, i, value);
+    return buf;
+}
+
+juce::AudioBuffer<float> makeRampBlock(int channels, int samples, float startVal, float step)
+{
+    juce::AudioBuffer<float> buf(channels, samples);
+    for (int ch = 0; ch < channels; ++ch)
+        for (int i = 0; i < samples; ++i)
+            buf.setSample(ch, i, startVal + static_cast<float>(i) * step);
+    return buf;
+}
+
+void sparseNonContiguousCapturesAndJitterSnap()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    constexpr double kSr = 8000.0;
+    mgr.prepare(kSr, 1, 100, 60, 2.0);
+    mgr.armCapture();
+
+    // Negative pre-roll block is clipped to [0, 50).
+    auto pre = makeRampBlock(1, 100, -50.0f, 1.0f);
+    mgr.processCaptureBlock(pre, true, -50);
+    // +1 sample jitter snaps cleanly onto contiguous offset 50.
+    auto cont = makeConstantBlock(1, 100, 0.25f);
+    mgr.processCaptureBlock(cont, true, 51);
+    // Non-contiguous jump to 100s (100000 samples) allocates zero silence for the gap.
+    auto later = makeConstantBlock(1, 200, -0.5f);
+    mgr.processCaptureBlock(later, true, 100000);
+    mgr.processCaptureBlock(later, false);
+    CHECK(mgr.shouldFinalize());
+    CHECK(mgr.finalizeCapture());
+    mgr.drainCapturedChunks(nullptr);
+
+    const auto snaps = mgr.getRegionSnapshots();
+    CHECK(snaps.size() == 2);
+    CHECK(snaps[0].startSample == 0 && snaps[0].endSample == 150);
+    CHECK(snaps[1].startSample == 100000 && snaps[1].endSample == 100200);
+    CHECK(mgr.getTotalCapturedSamples() == 350);
+    CHECK(snaps[0].dirty && snaps[1].dirty);
+
+    // Confirm dirty-region payload clipped negative pre-roll properly.
+    const auto dirty = mgr.getDirtyRegions(0.0);
+    CHECK(dirty.size() == 2);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 0) - 0.0f) < 1e-5f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 49) - 49.0f) < 1e-5f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 50) - 0.25f) < 1e-5f);
+    CHECK(std::abs(dirty[1].rawAudio.getSample(0, 199) - (-0.5f)) < 1e-5f);
+}
+
+void overlappingPunchInAndStaleGenerationRejection()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    constexpr double kSr = 8000.0;
+    mgr.prepare(kSr, 1, 100, 60, 2.0);
+
+    // Existing clean region covering [4000, 10000) with distinct raw/processed audio.
+    auto baseRaw = makeConstantBlock(1, 6000, 0.2f);
+    auto baseProc = makeConstantBlock(1, 6000, 0.8f);
+    CHECK(mgr.ingestRegionAudio(4000, baseRaw, kSr, true));
+    const auto genBefore = mgr.getRegionSnapshots()[0].generation;
+    CHECK(mgr.setRegionProcessedAudio(4000, baseProc, kSr));
+    CHECK(mgr.markRegionClean(4000, genBefore));
+    CHECK(!mgr.getRegionSnapshots()[0].dirty);
+
+    // Punch in across [5000, 7000) overwriting only that interior span.
+    auto punch = makeConstantBlock(1, 2000, -0.4f);
+    CHECK(mgr.ingestRegionAudio(5000, punch, kSr, true));
+    const auto afterPunch = mgr.getRegionSnapshots();
+    CHECK(afterPunch.size() == 1);
+    CHECK(afterPunch[0].startSample == 4000 && afterPunch[0].endSample == 10000);
+    CHECK(afterPunch[0].dirty);
+    CHECK(afterPunch[0].generation > genBefore);
+
+    // Stale generation markRegionClean must be rejected.
+    CHECK(!mgr.markRegionClean(4000, genBefore));
+    CHECK(mgr.getRegionSnapshots()[0].dirty);
+
+    // Verify untouched prefix/suffix survived and punch-in overwrote [5000, 7000).
+    const auto dirty = mgr.getDirtyRegions(0.0);
+    CHECK(dirty.size() == 1);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 500) - 0.2f) < 1e-5f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 1500) - (-0.4f)) < 1e-5f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 4500) - 0.2f) < 1e-5f);
+
+    // Processed audio outside punch-in remains intact during playback.
+    mgr.publishPlaybackSnapshot(kSr);
+    juce::AudioBuffer<float> dry = makeConstantBlock(1, 64, 0.0f);
+    juce::AudioBuffer<float> out(1, 64);
+    juce::AudioPlayHead::PositionInfo pos;
+    pos.setIsPlaying(false);
+    pos.setTimeInSamples(4500);
+    CHECK(mgr.processPlaybackBlock(dry, out, &pos));
+    CHECK(std::abs(out.getSample(0, 32) - 0.8f) < 1e-4f);
+    pos.setTimeInSamples(6000);
+    CHECK(mgr.processPlaybackBlock(dry, out, &pos));
+    CHECK(std::abs(out.getSample(0, 32) - (-0.4f)) < 1e-4f);
+
+    // Current generation cleans the region cleanly.
+    CHECK(mgr.markRegionClean(4000, afterPunch[0].generation));
+    CHECK(!mgr.getRegionSnapshots()[0].dirty);
+}
+
+void targetedRangeCaptureClipsAndAutoFinalizes()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    constexpr double kSr = 8000.0;
+    mgr.prepare(kSr, 1, 100, 60, 2.0);
+    CHECK(!mgr.armCaptureRange(100, 100));
+    CHECK(!mgr.armCaptureRange(-1, 100));
+    CHECK(mgr.armCaptureRange(500, 750));
+
+    auto block = makeRampBlock(1, 100, 0.0f, 1.0f);
+    mgr.processCaptureBlock(block, true, 300); // outside
+    CHECK(mgr.getState() == pitchnet::capture::CaptureState::WaitingForAudio);
+    mgr.processCaptureBlock(block, true, 450); // partial entry [500, 550)
+    CHECK(mgr.getState() == pitchnet::capture::CaptureState::Capturing);
+    CHECK(!mgr.shouldFinalize());
+    mgr.processCaptureBlock(block, true, 550); // full [550, 650)
+    mgr.processCaptureBlock(block, true, 650); // full [650, 750) -> end reached
+    CHECK(mgr.shouldFinalize());
+    CHECK(mgr.finalizeCapture());
+    mgr.drainCapturedChunks(nullptr);
+
+    const auto snaps = mgr.getRegionSnapshots();
+    CHECK(snaps.size() == 1);
+    CHECK(snaps[0].startSample == 500 && snaps[0].endSample == 750);
+    const auto dirty = mgr.getDirtyRegions(0.0);
+    CHECK(dirty.size() == 1);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 0) - 50.0f) < 1e-4f);
+    CHECK(std::abs(dirty[0].rawAudio.getSample(0, 249) - 99.0f) < 1e-4f);
+}
+
+void sparsePlaybackGapPassthroughAndResampling()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    mgr.prepare(48000.0, 1, 128, 60, 2.0);
+    auto r1 = makeConstantBlock(1, 4800, 0.35f);
+    auto r2 = makeConstantBlock(1, 4800, -0.6f);
+    CHECK(mgr.ingestRegionAudio(4800, r1, 48000.0, false));
+    CHECK(mgr.ingestRegionAudio(24000, r2, 48000.0, false));
+    mgr.publishPlaybackSnapshot(48000.0);
+
+    juce::AudioBuffer<float> dry = makeConstantBlock(1, 128, 0.11f);
+    juce::AudioBuffer<float> out(1, 128);
+    juce::AudioPlayHead::PositionInfo pos;
+    pos.setIsPlaying(false);
+
+    // Gap returns false (caller keeps dry passthrough).
+    pos.setTimeInSamples(12000);
+    CHECK(!mgr.processPlaybackBlock(dry, out, &pos));
+
+    // Interior of Region 1 is bit-exact (no edge fade distortion).
+    pos.setTimeInSamples(6000);
+    CHECK(mgr.processPlaybackBlock(dry, out, &pos));
+    for (int i = 0; i < 128; ++i)
+        CHECK(std::abs(out.getSample(0, i) - 0.35f) < 1e-6f);
+
+    // Straddling entry into Region 1 keeps dry before 4800 and fades smoothly into 0.35f.
+    pos.setTimeInSamples(4768);
+    CHECK(mgr.processPlaybackBlock(dry, out, &pos));
+    CHECK(std::abs(out.getSample(0, 0) - 0.11f) < 1e-6f);
+    CHECK(std::abs(out.getSample(0, 31) - 0.11f) < 1e-6f);
+    CHECK(out.getSample(0, 32) > 0.11f && out.getSample(0, 32) < 0.35f);
+    CHECK(std::abs(out.getSample(0, 64) - 0.35f) < 1e-6f);
+
+    // Sample-rate change 48k -> 44.1k resamples and re-indexes both regions cleanly.
+    mgr.prepare(44100.0, 1, 128, 60, 2.0);
+    const auto snaps44 = mgr.getRegionSnapshots();
+    CHECK(snaps44.size() == 2);
+    CHECK(std::abs(snaps44[0].startSeconds - 0.1) < 0.002);
+    CHECK(std::abs(snaps44[1].startSeconds - 0.5) < 0.002);
+    pos.setTimeInSamples(static_cast<std::int64_t>(std::llround(0.55 * 44100.0)));
+    CHECK(mgr.processPlaybackBlock(dry, out, &pos));
+    CHECK(std::abs(out.getSample(0, 64) - (-0.6f)) < 0.02f);
+}
+
+void lockFreeSpscStressTest()
+{
+    pitchnet::capture::MultiRegionCaptureManager mgr;
+    constexpr double kSr = 48000.0;
+    mgr.prepare(kSr, 2, 128, 120, 4.0);
+    mgr.armCapture();
+
+    std::atomic<bool> producerDone{false};
+    constexpr int kBlocks = 400;
+    constexpr int kBlockSize = 64;
+    std::thread producer([&]() {
+        auto blk = makeConstantBlock(2, kBlockSize, 0.25f);
+        for (int i = 0; i < kBlocks; ++i)
+        {
+            const std::int64_t pos = (i < 200) ? i * kBlockSize : 48000 + (i - 200) * kBlockSize;
+            mgr.processCaptureBlock(blk, true, pos);
+            if ((i % 25) == 0)
+                std::this_thread::yield();
+        }
+        mgr.processCaptureBlock(blk, false);
+        mgr.finalizeCapture();
+        producerDone.store(true, std::memory_order_release);
+    });
+
+    juce::AudioBuffer<float> dry = makeConstantBlock(2, kBlockSize, 0.0f);
+    juce::AudioBuffer<float> out(2, kBlockSize);
+    juce::AudioPlayHead::PositionInfo posInfo;
+    posInfo.setIsPlaying(true);
+    posInfo.setTimeInSamples(0);
+
+    while (!producerDone.load(std::memory_order_acquire))
+    {
+        if (mgr.drainCapturedChunks(nullptr) > 0)
+            mgr.publishPlaybackSnapshot(kSr);
+        mgr.processPlaybackBlock(dry, out, &posInfo);
+        std::this_thread::yield();
+    }
+    producer.join();
+    mgr.drainCapturedChunks(nullptr);
+    mgr.publishPlaybackSnapshot(kSr);
+
+    CHECK(mgr.getDroppedBlockCount() == 0);
+    const auto snaps = mgr.getRegionSnapshots();
+    CHECK(snaps.size() == 2);
+    CHECK(snaps[0].startSample == 0 && snaps[0].endSample == 200 * kBlockSize);
+    CHECK(snaps[1].startSample == 48000 && snaps[1].endSample == 48000 + 200 * kBlockSize);
+}
+
+void binarySerializationRoundTripAndCorruptRejection()
+{
+    pitchnet::capture::MultiRegionCaptureManager src;
+    src.prepare(48000.0, 2, 128, 60, 2.0);
+    auto r1 = makeConstantBlock(2, 1000, 0.3f);
+    auto p1 = makeConstantBlock(2, 1000, -0.3f);
+    auto r2 = makeConstantBlock(1, 500, 0.7f);
+    CHECK(src.ingestRegionAudio(2400, r1, 48000.0, false));
+    CHECK(src.setRegionProcessedAudio(2400, p1, 48000.0));
+    CHECK(src.ingestRegionAudio(96000, r2, 48000.0, true));
+
+    juce::MemoryBlock blob;
+    {
+        juce::MemoryOutputStream out(blob, false);
+        CHECK(src.serializeRegions(out));
+    }
+
+    pitchnet::capture::MultiRegionCaptureManager dst;
+    dst.prepare(48000.0, 2, 128, 60, 2.0);
+    {
+        juce::MemoryInputStream in(blob, false);
+        CHECK(dst.deserializeRegions(in));
+    }
+
+    const auto snaps = dst.getRegionSnapshots();
+    CHECK(snaps.size() == 2);
+    CHECK(snaps[0].startSample == 2400 && snaps[0].endSample == 3400);
+    CHECK(!snaps[0].dirty && snaps[0].hasProcessed);
+    CHECK(snaps[1].startSample == 96000 && snaps[1].endSample == 96500);
+    CHECK(snaps[1].dirty && !snaps[1].hasProcessed);
+
+    // Truncated stream fails without mutating existing valid regions.
+    {
+        juce::MemoryBlock truncated(blob.getData(), blob.getSize() / 2);
+        juce::MemoryInputStream in(truncated, false);
+        CHECK(!dst.deserializeRegions(in));
+        CHECK(dst.getRegionCount() == 2);
+    }
+
+    // Bad magic fails without mutating state.
+    {
+        juce::MemoryBlock badMagic(blob);
+        static_cast<unsigned char*>(badMagic.getData())[0] ^= 0xFF;
+        juce::MemoryInputStream in(badMagic, false);
+        CHECK(!dst.deserializeRegions(in));
+        CHECK(dst.getRegionCount() == 2);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    sparseNonContiguousCapturesAndJitterSnap();
+    overlappingPunchInAndStaleGenerationRejection();
+    targetedRangeCaptureClipsAndAutoFinalizes();
+    sparsePlaybackGapPassthroughAndResampling();
+    lockFreeSpscStressTest();
+    binarySerializationRoundTripAndCorruptRejection();
+    std::cout << "MultiRegionCaptureTests passed!\n";
+    return 0;
+}

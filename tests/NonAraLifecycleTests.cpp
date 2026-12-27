@@ -1,3 +1,4 @@
+#include "../Source/Audio/Capture/MultiRegionCaptureManager.h"
 #include "../Source/Audio/RealtimePitchProcessor.h"
 #include "../Source/Plugin/NonAraCaptureController.h"
 #include "TestAssert.h"
@@ -203,6 +204,32 @@ void lifecycleCompletesPendingCacheAndDropsDetachedAudio() {
   processor.setProject(&empty);
   CHECK(!processor.isReady());
 }
+void multiRegionCaptureLifecyclePreservesRegionsAcrossPrepare() {
+  pitchnet::capture::MultiRegionCaptureManager mgr;
+  mgr.prepare(48000.0, 2, 128, 60, 2.0);
+  mgr.armCapture();
+  juce::AudioBuffer<float> blk(2, 128);
+  for (int i = 0; i < 128; ++i) {
+    blk.setSample(0, i, 0.3f);
+    blk.setSample(1, i, -0.3f);
+  }
+  mgr.processCaptureBlock(blk, true, 0);
+  mgr.processCaptureBlock(blk, true, 48000);
+  mgr.processCaptureBlock(blk, false);
+  CHECK(mgr.shouldFinalize());
+  CHECK(mgr.finalizeCapture());
+  mgr.drainCapturedChunks(nullptr);
+  mgr.publishPlaybackSnapshot(48000.0);
+  CHECK(mgr.getRegionCount() == 2);
+
+  // Re-prepare at a different sample rate preserves both regions.
+  mgr.prepare(44100.0, 2, 128, 60, 2.0);
+  CHECK(mgr.getRegionCount() == 2);
+  CHECK(mgr.hasPlaybackSnapshot());
+  mgr.clearAllRegions();
+  CHECK(mgr.getRegionCount() == 0);
+  CHECK(!mgr.hasPlaybackSnapshot());
+}
 } // namespace
 
 int main() {
@@ -211,5 +238,6 @@ int main() {
   captureFinalizesWhenHostNeverSendsStoppedBlock();
   playbackHonorsSmallHostSeeks();
   lifecycleCompletesPendingCacheAndDropsDetachedAudio();
+  multiRegionCaptureLifecyclePreservesRegionsAcrossPrepare();
   std::cout << "Non-ARA lifecycle tests passed\n";
 }

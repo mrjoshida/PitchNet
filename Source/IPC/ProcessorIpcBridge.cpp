@@ -150,6 +150,13 @@ int ProcessorIpcBridge::getRegionCount() const
         return activeRegionCount;
 #endif
 
+    if (processor.multiRegionCapture)
+    {
+        const auto multiCount = processor.multiRegionCapture->getRegionCount();
+        if (multiCount > 0)
+            return static_cast<int>(multiCount);
+    }
+
     if (auto* project = const_cast<ProcessorIpcBridge*>(this)->getActiveProject())
     {
         const auto& ranges = project->getAudioData().playbackRegionRanges;
@@ -160,6 +167,28 @@ int ProcessorIpcBridge::getRegionCount() const
     }
 
     return 0;
+}
+
+std::vector<CaptureRegionInfo> ProcessorIpcBridge::getCaptureRegions() const
+{
+    std::vector<CaptureRegionInfo> out;
+    if (!processor.multiRegionCapture)
+        return out;
+    const auto snaps = processor.multiRegionCapture->getRegionSnapshots();
+    out.reserve(snaps.size());
+    for (const auto& s : snaps)
+    {
+        out.push_back(CaptureRegionInfo{
+            s.startSample,
+            s.endSample,
+            s.startSeconds,
+            s.endSeconds,
+            s.sampleRate,
+            s.dirty,
+            s.hasProcessed
+        });
+    }
+    return out;
 }
 
 double ProcessorIpcBridge::getTimelineOffsetSeconds() const
@@ -337,7 +366,13 @@ Project* ProcessorIpcBridge::getActiveProject()
     }
 
 #if JucePlugin_Enable_ARA
-    if (processor.araDocumentController != nullptr || processor.activeRegionKey.isNotEmpty())
+    const bool hasAraContext =
+        processor.activeRegionKey.isNotEmpty() || !processor.araRegions.empty();
+    const bool hasNonAraMultiRegions =
+        processor.multiRegionCapture &&
+        processor.multiRegionCapture->getRegionCount() > 0;
+    if ((processor.araDocumentController != nullptr || processor.activeRegionKey.isNotEmpty()) &&
+        (hasAraContext || !hasNonAraMultiRegions))
     {
         if (processor.regionCanvasAnalysisPending.load() || processor.activeRegionKey.isEmpty())
             return nullptr;
@@ -518,6 +553,9 @@ void ProcessorIpcBridge::onProjectEdited(Project& project, bool noteListChanged,
 
     processor.updateProjectStateFromEditor(project);
 
+    if (processor.multiRegionCapture && processor.multiRegionCapture->getRegionCount() > 0)
+        processor.syncMultiRegionProcessedAudio(project);
+
     if (needsResynthesis)
         processor.requestPluginProjectRender(project);
     else if (processor.mainComponent == nullptr)
@@ -536,7 +574,8 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
         return {false, {}, "Cannot trigger capture while an interactive edit is in progress."};
 
 #if JucePlugin_Enable_ARA
-    if (processor.araDocumentController != nullptr || processor.isARAModeActive())
+    if ((processor.araDocumentController != nullptr || processor.isARAModeActive()) &&
+        (processor.activeModification != nullptr || !processor.araRegions.empty()))
     {
         if (processor.activeModification == nullptr)
             return {false, {}, "No active ARA playback region available for re-analysis."};
@@ -562,7 +601,7 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
         if (processor.hasAraRegionProject(liveKey) &&
             !processor.araRegionProjectNeedsSourceHydration(liveKey))
         {
-            return {false, {}, "ARA region is already analyzed; partial region re-analysis requires Spec 3."};
+            return {false, {}, "ARA region is already analyzed; partial region re-analysis is non-ARA only."};
         }
 
         if (processor.araDocumentController == nullptr)
@@ -574,22 +613,42 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
     }
 #endif
 
+    const double hostSrRaw = processor.getHostSampleRate();
+    const double hostRate = (std::isfinite(hostSrRaw) && hostSrRaw > 0.0) ? hostSrRaw : 44100.0;
+    const auto maxSpanHost = static_cast<juce::int64>(
+        std::llround(hostRate * PitchNetAudioProcessor::MAX_CAPTURE_SECONDS));
+    if (endSample - startSample > maxSpanHost)
+        return {false, {}, "Requested sample range exceeds maximum capture length."};
+
+    const double capSrRaw = processor.multiRegionCapture ? processor.multiRegionCapture->getSampleRate() : hostRate;
+    const double capRate = (std::isfinite(capSrRaw) && capSrRaw > 0.0) ? capSrRaw : hostRate;
+    const double hostToCap = capRate / hostRate;
+    const auto capStart = static_cast<std::int64_t>(std::llround(static_cast<double>(startSample) * hostToCap));
+    const auto capEnd = static_cast<std::int64_t>(std::llround(static_cast<double>(endSample) * hostToCap));
+    if (capStart < 0 || capEnd <= capStart)
+        return {false, {}, "Requested sample range could not be represented safely."};
+
+    if (processor.multiRegionCapture &&
+        processor.multiRegionCapture->hasRegionIntersecting(capStart, capEnd))
+    {
+        processor.multiRegionCapture->markRangeDirty(capStart, capEnd);
+        processor.enqueueDirtyCaptureRegions(0.0);
+        processor.pumpDirtyCaptureRegionQueue();
+        return {true, "reanalysis_triggered", {}};
+    }
+
     if (auto* project = getActiveProject())
     {
         const auto& audioData = project->getAudioData();
         const int rate = audioData.sampleRate > 0
             ? audioData.sampleRate
-            : static_cast<int>(std::lround(std::max(1.0, processor.getHostSampleRate())));
+            : static_cast<int>(std::lround(std::max(1.0, hostRate)));
         const auto& recorded = audioData.originalWaveform.getNumSamples() > 0
             ? audioData.originalWaveform
             : audioData.waveform;
 
         if (recorded.getNumSamples() > 0 && rate > 0)
         {
-            const double srNow = processor.getHostSampleRate();
-            const double hostRate = (std::isfinite(srNow) && srNow > 0.0)
-                ? srNow
-                : static_cast<double>(rate);
             const double scale = static_cast<double>(rate) / hostRate;
             if (!std::isfinite(scale) || scale <= 0.0)
                 return {false, {}, "Invalid sample rate configuration."};
@@ -603,23 +662,26 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
             const int localStart = static_cast<int>(std::llround(localStartD));
             const int localEnd = static_cast<int>(std::llround(localEndD));
 
-            if (localEnd > localStart)
+            if (localEnd > localStart && processor.multiRegionCapture)
             {
                 const int sliceSamples = localEnd - localStart;
                 juce::AudioBuffer<float> slice(recorded.getNumChannels(), sliceSamples);
                 for (int ch = 0; ch < recorded.getNumChannels(); ++ch)
                     slice.copyFrom(ch, 0, recorded, ch, localStart, sliceSamples);
 
-                const double timelineOffsetSec = (static_cast<double>(localStart) / scale) / hostRate;
-                processor.requestCapturedAudioAnalysis(slice, static_cast<double>(rate), timelineOffsetSec);
+                const auto projStart = static_cast<std::int64_t>(std::llround(
+                    (static_cast<double>(localStart) / scale) * hostToCap));
+                processor.multiRegionCapture->ingestRegionAudio(
+                    projStart, slice, static_cast<double>(rate), true);
+                processor.enqueueDirtyCaptureRegions(0.0);
+                processor.pumpDirtyCaptureRegionQueue();
                 return {true, "reanalysis_triggered", {}};
             }
-            return {false, {}, "Requested sample range lies outside recorded audio."};
         }
     }
 
-    // Fallback until Spec 3 (Multi-Region Capture Manager) lands: arm capture.
-    processor.startCapture();
+    if (!processor.startCaptureRange(capStart, capEnd))
+        return {false, {}, "Could not arm targeted capture range."};
     return {true, "capture_armed", {}};
 }
 

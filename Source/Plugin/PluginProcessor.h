@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../Audio/Capture/MultiRegionCaptureManager.h"
 #include "../Audio/Engine/PluginTransportController.h"
 #include "../Audio/RealtimePitchProcessor.h"
 #include "../JuceHeader.h"
@@ -10,6 +11,7 @@
 #include "HostCompatibility.h"
 #include "NonAraCaptureController.h"
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -364,17 +366,22 @@ public:
 
   // Non-ARA mode: capture control
   void startCapture();
+  bool startCaptureRange(std::int64_t startSample, std::int64_t endSample);
   void stopCapture();
+  void enqueueDirtyCaptureRegions(double minSecondsToKeep);
+  void pumpDirtyCaptureRegionQueue();
+  void syncMultiRegionProcessedAudio(const Project &project);
   bool isCapturing() const {
-    return captureController && captureController->getState() ==
-                                    NonAraCaptureController::State::Capturing;
+    return multiRegionCapture &&
+           multiRegionCapture->getState() ==
+               pitchnet::capture::CaptureState::Capturing;
   }
   bool isCaptureArmed() const {
-    if (!captureController)
+    if (!multiRegionCapture)
       return false;
-    const auto state = captureController->getState();
-    return state == NonAraCaptureController::State::WaitingForAudio ||
-           state == NonAraCaptureController::State::Capturing;
+    const auto state = multiRegionCapture->getState();
+    return state == pitchnet::capture::CaptureState::WaitingForAudio ||
+           state == pitchnet::capture::CaptureState::Capturing;
   }
 
   // ========== Parameter Access ==========
@@ -405,11 +412,8 @@ private:
   /** Not the audio thread: finish an in-progress take because the host
    *  deactivated the plug-in instead of sending a transport-stopped block. */
   void finalizeCaptureForHostStop();
-  /** Audio thread: hand a take claimed by finalizeCapture() to the message
-   *  thread for analysis. Works with the editor closed - the analysis path is
-   *  headless-safe, and dropping a claimed take here loses it for good. */
-  void dispatchFinalizedCapture(
-      const NonAraCaptureController::FinalizeResult &result);
+  /** Audio thread: notify the message thread that a capture finalized. */
+  void dispatchFinalizedCapture(bool targetedRange);
 
   // ---- Captured-but-not-yet-analyzed take (issue #19) ----------------------
   // Ableton destroys and re-creates the plug-in instance as part of a freeze,
@@ -685,16 +689,26 @@ private:
       std::make_shared<std::atomic<bool>>(false);
   std::set<juce::String> polyphonicRenderAfterRestore;
 
-  // Non-ARA capture (Stage 2A): decoupled controller
-  std::shared_ptr<NonAraCaptureController> captureController =
-      std::make_shared<NonAraCaptureController>();
+  // Non-ARA multi-region sparse capture manager (Spec 3, upstream-clean).
+  std::shared_ptr<pitchnet::capture::MultiRegionCaptureManager>
+      multiRegionCapture =
+          std::make_shared<pitchnet::capture::MultiRegionCaptureManager>();
+  juce::AudioBuffer<float> capturePlaybackScratch;
+  juce::AudioBuffer<float> dryMixScratch;
+  std::atomic<bool> captureFinalizedPending{false};
+  std::atomic<bool> captureFinalizedWasTargeted{false};
+  std::deque<pitchnet::capture::DirtyRegionWorkItem> dirtyRegionQueue;
+  bool dirtyRegionAnalysisActive = false;
+  std::optional<pitchnet::capture::DirtyRegionWorkItem> activeDirtyRegion;
+  std::optional<AnalysisModeState> pendingReanalyzeMode;
+  bool pendingReanalyzeReplaceProject = false;
   // Audio-thread-only change detectors for CAPTURE_DIAG (issue #19).
   int captureDiagLastSignature = -1;
   int captureDiagLastSecondsBucket = -1;
   bool captureDiagLastHadPosition = true;
   bool captureDiagLastBypassed = false;
-  NonAraCaptureController::State lastCaptureUiState =
-      NonAraCaptureController::State::Idle;
+  pitchnet::capture::CaptureState lastCaptureUiState =
+      pitchnet::capture::CaptureState::Idle;
   struct LiveCaptureUiState {
     std::atomic<bool> pending{false};
     std::atomic<int> latestSamples{0};
