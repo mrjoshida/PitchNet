@@ -101,9 +101,10 @@ struct SparsePlaybackTimeline
  *   zero heap allocations, zero mutexes, zero spinlocks, zero I/O.
  * - Lifetime contract: per JUCE/VST3/ARA host rules, callers must stop
  *   initiating new calls to processCaptureBlock() / processPlaybackBlock()
- *   before destroying MultiRegionCaptureManager. The heap-allocated
- *   AudioRuntimeControl and 50 ms quiesce wait serve solely as a backstop
- *   for already-entered audio callbacks preempted past destructor entry.
+ *   before destroying MultiRegionCaptureManager or calling prepare(). The
+ *   heap-allocated AudioRuntimeControl and 50 ms quiesce wait serve solely as
+ *   a backstop for callbacks that have already entered InFlightGuard
+ *   (incremented inFlightAudio) before destruction or prepare() starts.
  * - prepare() is lifecycle-only (must not run concurrently with processBlock).
  * - All region-map mutations, draining, analysis dispatch, and serialization
  *   run on the message/non-audio thread guarded by regionsMutex.

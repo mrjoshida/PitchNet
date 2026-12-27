@@ -119,7 +119,10 @@ public:
   // SwiftF0: release installers since 0.7.4 neither ship nor keep the model.
   PitchDetectorType getEffectivePitchDetector() const;
   bool isInferenceBusy() const;
-  bool isLoading() const { return isLoadingAudio.load(); }
+  bool isLoading() const {
+    return isLoadingAudio.load(std::memory_order_acquire) ||
+           activeHostLoadingJobId.load(std::memory_order_acquire) != 0;
+  }
 
   using ProgressCallback =
       std::function<void(double, const juce::String &)>;
@@ -364,6 +367,7 @@ private:
   std::atomic<bool> isLoadingAudio{false};
   std::atomic<bool> cancelLoadingFlag{false};
   std::atomic<std::uint64_t> hostAnalysisJobId{0};
+  std::atomic<std::uint64_t> activeHostLoadingJobId{0};
 
   // Async render state
 

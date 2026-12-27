@@ -156,7 +156,8 @@ bool isValidSampleRate(double sr) noexcept
 void ensureBufferCapacity(juce::AudioBuffer<float>& buffer,
                           int minChannels,
                           std::int64_t currentValidSamples,
-                          std::int64_t requiredSamples)
+                          std::int64_t requiredSamples,
+                          std::int64_t maxGrowthSamples = kMaxBufferSamples)
 {
     const int targetChannels = std::max(buffer.getNumChannels(), std::max(1, minChannels));
     const std::int64_t clampedReq = std::max<std::int64_t>(1, std::min(requiredSamples, kMaxBufferSamples));
@@ -166,17 +167,21 @@ void ensureBufferCapacity(juce::AudioBuffer<float>& buffer,
         return;
     }
 
+    const std::int64_t effectiveCap =
+        (maxGrowthSamples > 0)
+            ? std::min(kMaxBufferSamples, std::max(clampedReq, maxGrowthSamples))
+            : kMaxBufferSamples;
     std::int64_t grownSamples = std::max<std::int64_t>(static_cast<std::int64_t>(buffer.getNumSamples()), 1024);
     while (grownSamples < clampedReq)
     {
-        if (grownSamples >= kMaxBufferSamples / 2)
+        if (grownSamples >= effectiveCap / 2)
         {
-            grownSamples = kMaxBufferSamples;
+            grownSamples = effectiveCap;
             break;
         }
         grownSamples *= 2;
     }
-    grownSamples = std::max(grownSamples, clampedReq);
+    grownSamples = std::min(effectiveCap, std::max(grownSamples, clampedReq));
 
     juce::AudioBuffer<float> next(targetChannels, static_cast<int>(grownSamples));
     next.clear();
@@ -575,8 +580,14 @@ bool MultiRegionCaptureManager::armCaptureRange(std::int64_t startSample,
     drainCapturedChunks(nullptr);
     std::uint64_t expected = makeControl(idleGen, CaptureState::Idle, false);
     const std::uint64_t desired = makeControl(idleGen + 1, CaptureState::WaitingForAudio, true);
-    return runtimeControl->captureControl.compare_exchange_strong(
+    const bool armed = runtimeControl->captureControl.compare_exchange_strong(
         expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+    if (!armed)
+    {
+        runtimeControl->targetRangeActive.store(false, std::memory_order_release);
+        lastArmWasTargetedRange.store(false, std::memory_order_release);
+    }
+    return armed;
 }
 
 std::optional<std::pair<std::int64_t, std::int64_t>>
@@ -1202,7 +1213,10 @@ bool MultiRegionCaptureManager::ingestSamplesLocked(std::int64_t hostStartSample
                 return false;
             }
             const std::int64_t nextLen = prevValid + newLen;
-            ensureBufferCapacity(existing.rawAudio, src->getNumChannels(), prevValid, nextLen);
+            const std::int64_t budgetCap =
+                maxTotalCapturedSamples.load(std::memory_order_acquire);
+            ensureBufferCapacity(existing.rawAudio, src->getNumChannels(),
+                                 prevValid, nextLen, budgetCap);
             for (int ch = 0; ch < existing.rawAudio.getNumChannels(); ++ch)
             {
                 const int srcCh = std::min(ch, src->getNumChannels() - 1);
@@ -1215,7 +1229,7 @@ bool MultiRegionCaptureManager::ingestSamplesLocked(std::int64_t hostStartSample
                 ensureBufferCapacity(
                     existing.processedAudio, src->getNumChannels(),
                     std::min<std::int64_t>(existing.processedAudio.getNumSamples(), prevValid),
-                    nextLen);
+                    nextLen, budgetCap);
                 for (int ch = 0; ch < existing.processedAudio.getNumChannels(); ++ch)
                 {
                     const int srcCh = std::min(ch, src->getNumChannels() - 1);
@@ -1245,7 +1259,10 @@ bool MultiRegionCaptureManager::ingestSamplesLocked(std::int64_t hostStartSample
         CaptureRegion region;
         region.startSample = newStart;
         region.sampleRate = effectiveRate;
-        ensureBufferCapacity(region.rawAudio, src->getNumChannels(), 0, newLen);
+        const std::int64_t budgetCap =
+            maxTotalCapturedSamples.load(std::memory_order_acquire);
+        ensureBufferCapacity(region.rawAudio, src->getNumChannels(), 0, newLen,
+                             budgetCap);
         for (int ch = 0; ch < src->getNumChannels(); ++ch)
             region.rawAudio.copyFrom(ch, 0, *src, ch, 0, static_cast<int>(newLen));
         region.validSamples = newLen;

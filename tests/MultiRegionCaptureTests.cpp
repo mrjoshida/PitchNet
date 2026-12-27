@@ -982,6 +982,60 @@ void round8PrepareRaceGenZeroAndMaxRegionCap()
     }
 }
 
+void round12ArmFailureCleanupAndGrowthCap()
+{
+    // H2 (Round 12): failed armCaptureRange clears targetRangeActive / does not leave stale range.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(8000.0, 1, 64, 1)); // maxTotalCapturedSamples = 8000
+        CHECK(mgr.armCaptureRange(100, 200));
+        CHECK(mgr.getArmedTargetRange().has_value());
+        mgr.processCaptureBlock(makeConstantBlock(1, 64, 0.25f), true, 100);
+        mgr.processCaptureBlock(makeConstantBlock(1, 36, 0.25f), true, 164);
+        bool targeted = false;
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(targeted);
+
+        // Out-of-budget request must fail without arming a stale target range
+        // or discarding the un-drained finalized capture.
+        CHECK(!mgr.armCaptureRange(500, 20000));
+        CHECK(!mgr.getArmedTargetRange().has_value());
+        CHECK(mgr.getState() == pitchnet::capture::CaptureState::Complete);
+        // Invalid inverted range must also leave target range empty.
+        CHECK(!mgr.armCaptureRange(500, 400));
+        CHECK(!mgr.getArmedTargetRange().has_value());
+        mgr.drainCapturedChunks(nullptr);
+        CHECK(mgr.getState() == pitchnet::capture::CaptureState::Idle);
+    }
+
+    // L10 (Round 12): contiguous append near maxTotalCapturedSamples succeeds cleanly
+    // while keeping buffer growth capped at maxTotalCapturedSamples.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        CHECK(mgr.prepare(8000.0, 1, 512, 1)); // maxTotalCapturedSamples = 8000
+        const std::int64_t total = 8000;
+        mgr.armCapture();
+        std::int64_t pos = 0;
+        while (pos < total)
+        {
+            const int n = static_cast<int>(std::min<std::int64_t>(512, total - pos));
+            mgr.processCaptureBlock(makeConstantBlock(1, n, 0.2f), true, pos);
+            mgr.drainCapturedChunks(nullptr);
+            pos += n;
+        }
+        mgr.processCaptureBlock(makeConstantBlock(1, 64, 0.0f), false);
+        CHECK(mgr.finalizeCapture());
+        bool drained = false;
+        mgr.drainCapturedChunks(nullptr, &drained);
+        CHECK(drained);
+        const auto snaps = mgr.getRegionSnapshots();
+        CHECK(snaps.size() == 1);
+        CHECK(snaps[0].startSample == 0);
+        CHECK(snaps[0].endSample == total);
+        CHECK(mgr.getTotalCapturedSamples() == total);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1007,6 +1061,7 @@ int main()
     currentAndDirtyChecksAndExtremeSampleGuards();
     round7BudgetSlackShortDropGenBoundsAndDeserializeDisarm();
     round8PrepareRaceGenZeroAndMaxRegionCap();
+    round12ArmFailureCleanupAndGrowthCap();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

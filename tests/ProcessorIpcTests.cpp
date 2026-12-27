@@ -7,6 +7,7 @@
 
 #include "../Source/IPC/httplib.h"
 #include "../Source/Models/Project.h"
+#include "../Source/Models/ProjectSerializer.h"
 #include "../Source/Models/SharedNoteSummaryBus.h"
 #include "../Source/Plugin/PluginProcessor.h"
 #include "../Source/UI/MainComponent.h"
@@ -1507,6 +1508,67 @@ int main()
         }
 
         reloaded.reset();
+
+        // Round 12 (M4, L11, L15):
+        // - reanalyzeCapturedTimeline() is a no-op while capture is armed.
+        // - POST /capture/regions at exact 300s host boundary succeeds.
+        // - Off-thread legacy JSON setStateInformation() updates APVTS outside locks cleanly.
+        {
+            auto r12Proc = std::make_unique<PitchNetAudioProcessor>();
+            MockPlayHead r12Ph;
+            r12Proc->setPlayHead(&r12Ph);
+            r12Proc->prepareToPlay(48000.0, 512);
+            CHECK(r12Proc->startCaptureRange(0, 48000));
+            CHECK(r12Proc->isCaptureArmed());
+            r12Proc->reanalyzeCapturedTimeline(AnalysisModeState{});
+            CHECK(r12Proc->isCaptureArmed());
+            r12Proc->stopCapture();
+            CHECK(!r12Proc->isCaptureArmed());
+
+            waitOnMessageThread([&]() {
+                return capDir.findChildFiles(juce::File::findFiles, false, "*.json").size() == 1;
+            }, 5000);
+            const auto r12Desc = capDir.findChildFiles(juce::File::findFiles, false, "*.json").getFirst();
+            const int r12Port = static_cast<int>(parseJson(r12Desc.loadFileAsString().toStdString()).getProperty("port", 0));
+            CHECK(r12Port > 0);
+            int maxSpanStatus = 0;
+            juce::String maxSpanMode;
+            std::atomic<bool> maxSpanDone{false};
+            std::thread maxSpanThread([&]() {
+                httplib::Client cli("127.0.0.1", r12Port);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                auto res = cli.Post("/capture/regions",
+                                    "{\"start_sample\":0,\"end_sample\":14400000}",
+                                    "application/json");
+                maxSpanStatus = res ? res->status : -1;
+                if (res && res->status == 200)
+                    maxSpanMode = parseJson(res->body).getProperty("mode", "").toString();
+                maxSpanDone.store(true);
+            });
+            waitOnMessageThread([&]() { return maxSpanDone.load(); }, 5000);
+            maxSpanThread.join();
+            CHECK(maxSpanStatus == 200);
+            CHECK(maxSpanMode == "capture_armed");
+            r12Proc->stopCapture();
+
+            auto legacyProj = makeSyntheticProject();
+            legacyProj.setGlobalPitchOffset(2.5f);
+            legacyProj.setFormantShift(-1.5f);
+            const auto legacyJson = juce::JSON::toString(ProjectSerializer::toJson(legacyProj), false).toStdString();
+            std::atomic<bool> legacyDone{false};
+            std::thread legacyThread([&]() {
+                r12Proc->setStateInformation(legacyJson.data(), static_cast<int>(legacyJson.size()));
+                legacyDone.store(true);
+            });
+            waitOnMessageThread([&]() { return legacyDone.load(); }, 5000);
+            legacyThread.join();
+            auto* pitchParam = r12Proc->getAPVTS().getParameter(PitchNetAudioProcessor::PARAM_PITCH_OFFSET);
+            auto* formantParam = r12Proc->getAPVTS().getParameter(PitchNetAudioProcessor::PARAM_FORMANT_SHIFT);
+            CHECK(pitchParam != nullptr && std::abs(pitchParam->convertFrom0to1(pitchParam->getValue()) - 2.5f) < 0.05f);
+            CHECK(formantParam != nullptr && std::abs(formantParam->convertFrom0to1(formantParam->getValue()) - (-1.5f)) < 0.05f);
+            r12Proc.reset();
+        }
         capDir.deleteRecursively();
     }
 

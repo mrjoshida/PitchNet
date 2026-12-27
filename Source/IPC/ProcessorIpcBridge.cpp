@@ -137,6 +137,7 @@ double ProcessorIpcBridge::getPlayheadSec() const
 
 int ProcessorIpcBridge::getRegionCount() const
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
 #if JucePlugin_Enable_ARA
     int activeRegionCount = 0;
     for (const auto& entry : processor.araRegions)
@@ -221,6 +222,7 @@ bool ProcessorIpcBridge::isInteractiveDragActive() const
 
 bool ProcessorIpcBridge::isActiveProjectHydratedForEditing() const
 {
+    const juce::ScopedLock psl(processor.processorStateLock);
 #if JucePlugin_Enable_ARA
     if (processor.activeRegionKey.isNotEmpty() &&
         processor.araRegionProjectNeedsSourceHydration(processor.activeRegionKey))
@@ -639,12 +641,17 @@ CaptureRegionResult ProcessorIpcBridge::triggerCaptureRegion(juce::int64 startSa
     const double capRate = (std::isfinite(capSrRaw) && capSrRaw > 0.0) ? capSrRaw : hostRate;
     const double hostToCap = capRate / hostRate;
     const auto capStart = static_cast<std::int64_t>(std::llround(static_cast<double>(startSample) * hostToCap));
-    const auto capEnd = static_cast<std::int64_t>(std::llround(static_cast<double>(endSample) * hostToCap));
+    auto capEnd = static_cast<std::int64_t>(std::llround(static_cast<double>(endSample) * hostToCap));
     if (capStart < 0 || capEnd <= capStart)
         return {false, {}, "Requested sample range could not be represented safely."};
     if (processor.multiRegionCapture)
     {
         const auto maxSpanCap = processor.multiRegionCapture->getMaxTotalCapturedSamples();
+        if (maxSpanCap > 0 && (capEnd - capStart) == maxSpanCap + 1 &&
+            (endSample - startSample) <= maxSpanHost)
+        {
+            capEnd = capStart + maxSpanCap;
+        }
         if (maxSpanCap > 0 && (capEnd - capStart) > maxSpanCap)
             return {false, {}, "Requested sample range exceeds maximum capture length."};
     }

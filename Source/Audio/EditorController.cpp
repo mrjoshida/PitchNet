@@ -593,7 +593,7 @@ void EditorController::loadAudioFileAsync(
     const LoadCompleteCallback &onComplete,
     const CancelCallback &onCancelled)
 {
-  if (isLoadingAudio.load())
+  if (isLoading())
     return;
 
   cancelLoadingFlag = false;
@@ -732,9 +732,9 @@ void EditorController::setHostAudioAsync(
     HostAnalysisOptions options)
 {
   // Advance jobId before flagging loading/cancel so any exiting superseded
-  // worker sees hostAnalysisJobId != jobId and cannot clear isLoadingAudio.
+  // worker cannot clear activeHostLoadingJobId via CAS.
   const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
-  isLoadingAudio = true;
+  activeHostLoadingJobId.store(jobId, std::memory_order_release);
   cancelLoadingFlag.store(true);
   if (loaderThread.joinable())
   {
@@ -751,10 +751,14 @@ void EditorController::setHostAudioAsync(
   loaderThread = std::thread([this, buffer, sampleRate, onProgress, onComplete, jobId,
                               options = std::move(options)]() mutable
                              {
+    auto clearHostLoading = [this, jobId]() {
+      std::uint64_t expectedJob = jobId;
+      activeHostLoadingJobId.compare_exchange_strong(
+          expectedJob, 0, std::memory_order_acq_rel, std::memory_order_acquire);
+    };
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      if (hostAnalysisJobId.load() == jobId)
-        isLoadingAudio = false;
+      clearHostLoading();
       if (options.onCancelled && !shuttingDown.load())
         juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
@@ -779,8 +783,7 @@ void EditorController::setHostAudioAsync(
 
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      if (hostAnalysisJobId.load() == jobId)
-        isLoadingAudio = false;
+      clearHostLoading();
       if (options.onCancelled && !shuttingDown.load())
         juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
@@ -843,8 +846,7 @@ void EditorController::setHostAudioAsync(
 
     if (cancelLoadingFlag.load() || hostAnalysisJobId.load() != jobId)
     {
-      if (hostAnalysisJobId.load() == jobId)
-        isLoadingAudio = false;
+      clearHostLoading();
       if (options.onCancelled && !shuttingDown.load())
         juce::MessageManager::callAsync([cb = std::move(options.onCancelled)]() { cb(); });
       return;
@@ -865,16 +867,17 @@ void EditorController::setHostAudioAsync(
           std::lock_guard<std::mutex> lock(gate->execMutex);
           if (!gate->alive.load(std::memory_order_acquire))
             return;
+          std::uint64_t expectedJob = jobId;
+          activeHostLoadingJobId.compare_exchange_strong(
+              expectedJob, 0, std::memory_order_acq_rel,
+              std::memory_order_acquire);
           if (hostAnalysisJobId.load() != jobId || cancelLoadingFlag.load())
           {
-            if (hostAnalysisJobId.load() == jobId)
-              isLoadingAudio = false;
             if (onCancelled)
               onCancelled();
             return;
           }
           setProject(std::move(project));
-          isLoadingAudio = false;
           if (onComplete)
             onComplete(original);
         }); });
@@ -885,7 +888,7 @@ void EditorController::classifyHostAudioAsync(
     std::function<void(std::vector<AnalysisModeState>)> onComplete)
 {
   const auto jobId = hostAnalysisJobId.fetch_add(1) + 1;
-  isLoadingAudio = true;
+  activeHostLoadingJobId.store(jobId, std::memory_order_release);
   cancelLoadingFlag.store(true);
   if (loaderThread.joinable())
   {
@@ -946,9 +949,12 @@ void EditorController::classifyHostAudioAsync(
           std::lock_guard<std::mutex> lock(gate->execMutex);
           if (!gate->alive.load(std::memory_order_acquire))
             return;
+          std::uint64_t expectedJob = jobId;
+          activeHostLoadingJobId.compare_exchange_strong(
+              expectedJob, 0, std::memory_order_acq_rel,
+              std::memory_order_acquire);
           if (hostAnalysisJobId.load() != jobId)
             return;
-          isLoadingAudio = false;
           if (done && onComplete)
             onComplete(std::move(states));
         }); });
@@ -1942,7 +1948,7 @@ void EditorController::reanalyzeAsync(
     const AnalysisModeState &state, const ProgressCallback &onProgress,
     std::function<void(std::unique_ptr<Project>)> onComplete)
 {
-  if (isLoadingAudio.load() || !project)
+  if (isLoading() || !project)
   {
     if (onComplete)
       onComplete(nullptr);
@@ -2167,7 +2173,7 @@ void EditorController::restorePolyphonicAsync(
     std::function<void(std::shared_ptr<const PolyphonicTake>)> onComplete)
 {
   const auto pending = project ? project->getPendingPolyphonicRestore() : nullptr;
-  if (isLoadingAudio.load() || !pending)
+  if (isLoading() || !pending)
   {
     if (onComplete)
       onComplete(nullptr);
