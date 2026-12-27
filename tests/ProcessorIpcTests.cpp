@@ -1206,6 +1206,93 @@ int main()
         CHECK(proc->isCaptureArmed());
         proc->stopCapture();
 
+        // M4: upsampling a targeted range flush against 24h boundary keeps capture armed.
+        const std::int64_t end24h44 = static_cast<std::int64_t>(std::llround(44100.0 * 3600.0 * 24.0));
+        proc->prepareToPlay(44100.0, 512);
+        CHECK(proc->startCaptureRange(end24h44 - 1, end24h44));
+        proc->prepareToPlay(48000.0, 512);
+        CHECK(proc->isCaptureArmed());
+        proc->stopCapture();
+
+        // H1: prepareToPlay(48000.0) mid-capture on message thread finalizes and resamples cleanly.
+        {
+            auto srProc = std::make_unique<PitchNetAudioProcessor>();
+            MockPlayHead srPh;
+            srProc->setPlayHead(&srPh);
+            srProc->prepareToPlay(44100.0, 512);
+            juce::AudioProcessor::TrackProperties srProps;
+            srProps.name = "SR Change Bus";
+            srProc->updateTrackProperties(srProps);
+            waitOnMessageThread([&]() {
+                return capDir.findChildFiles(juce::File::findFiles, false, "*.json").size() == 2;
+            }, 5000);
+            int srPort = 0;
+            for (const auto& f : capDir.findChildFiles(juce::File::findFiles, false, "*.json"))
+            {
+                const auto j = parseJson(f.loadFileAsString().toStdString());
+                if (j.getProperty("track_name", "").toString() == "SR Change Bus")
+                    srPort = static_cast<int>(j.getProperty("port", 0));
+            }
+            CHECK(srPort > 0);
+            CHECK(srProc->startCaptureRange(0, 4410));
+            {
+                juce::AudioBuffer<float> b(2, 512);
+                juce::MidiBuffer m;
+                b.clear();
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < 512; ++i)
+                        b.setSample(ch, i, 0.25f);
+                srPh.playing = true;
+                srPh.samplePos = 0;
+                srProc->processBlock(b, m);
+            }
+            srProc->prepareToPlay(48000.0, 512);
+            CHECK(!srProc->isCaptureArmed());
+            double reportedRegionRate = 0.0;
+            int reportedRegions = 0;
+            std::atomic<bool> srDone{false};
+            std::thread srThread([&]() {
+                httplib::Client cli("127.0.0.1", srPort);
+                cli.set_connection_timeout(5, 0);
+                cli.set_read_timeout(5, 0);
+                auto st = cli.Get("/state");
+                if (st && st->status == 200)
+                {
+                    const auto j = parseJson(st->body);
+                    reportedRegions = static_cast<int>(j.getProperty("region_count", 0));
+                    const auto crVar = j.getProperty("capture_regions", juce::var());
+                    const auto* arr = crVar.getArray();
+                    if (arr != nullptr && arr->size() == 1)
+                        reportedRegionRate = static_cast<double>(arr->getReference(0).getProperty("sample_rate", 0.0));
+                }
+                srDone.store(true);
+            });
+            waitOnMessageThread([&]() { return srDone.load(); }, 5000);
+            srThread.join();
+            CHECK(reportedRegions == 1);
+            CHECK(std::abs(reportedRegionRate - 48000.0) < 1.0);
+        }
+
+        // M6: kPendingCaptureTakeMagic trailer with NaN takeOffset or out-of-range takeRate is ignored safely.
+        {
+            juce::MemoryBlock badTakeState(savedState);
+            {
+                juce::MemoryOutputStream out(badTakeState, true);
+                out.writeInt(static_cast<int>(0x504E544Bu)); // kPendingCaptureTakeMagic (PNTK)
+                out.writeInt(1); // kPendingCaptureTakeVersion
+                out.writeDouble(1.0); // invalid takeRate (< 8000)
+                out.writeDouble(std::numeric_limits<double>::quiet_NaN()); // invalid takeOffset
+                out.writeInt(1);
+                out.writeInt(4);
+                for (int i = 0; i < 4; ++i)
+                    out.writeFloat(0.1f);
+            }
+            auto badTakeProc = std::make_unique<PitchNetAudioProcessor>();
+            badTakeProc->prepareToPlay(48000.0, 512);
+            badTakeProc->setStateInformation(badTakeState.getData(), static_cast<int>(badTakeState.getSize()));
+            CHECK(!badTakeProc->isCaptureArmed());
+        }
+
         // Real negative pre-roll (-256) oversized block crossing sample 0 (M5 regression).
         CHECK(proc->startCaptureRange(0, 2048));
         pumpTransport(0, 2560, 0.4f);

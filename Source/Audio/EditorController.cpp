@@ -853,8 +853,10 @@ void EditorController::setHostAudioAsync(
         [this, project = std::move(projectCopy),
          original = std::move(originalWaveform), onComplete,
          onCancelled = std::move(options.onCancelled), jobId]() mutable {
-          if (hostAnalysisJobId.load() != jobId)
+          if (hostAnalysisJobId.load() != jobId || cancelLoadingFlag.load())
           {
+            if (hostAnalysisJobId.load() == jobId)
+              isLoadingAudio = false;
             if (onCancelled)
               onCancelled();
             return;

@@ -682,6 +682,138 @@ void currentAndDirtyChecksAndExtremeSampleGuards()
     CHECK(!mgr.hasPlaybackSnapshot());
 }
 
+void round7BudgetSlackShortDropGenBoundsAndDeserializeDisarm()
+{
+    // M1: 96kHz exact 1s budget across 3 regions -> prepare(44100.0) -> serialize -> deserialize at 44.1kHz succeeds.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        mgr.prepare(96000.0, 1, 64, 1, 1.0);
+        CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(1, 1, 0.2f), 96000.0, false));
+        CHECK(mgr.ingestRegionAudio(100, makeConstantBlock(1, 1, 0.3f), 96000.0, false));
+        CHECK(mgr.ingestRegionAudio(200, makeConstantBlock(1, 95998, 0.4f), 96000.0, false));
+        CHECK(mgr.getTotalCapturedSamples() == 96000);
+        CHECK(mgr.prepare(44100.0, 1, 64, 1, 1.0));
+        juce::MemoryBlock blob;
+        {
+            juce::MemoryOutputStream out(blob, false);
+            CHECK(mgr.serializeRegions(out));
+        }
+        pitchnet::capture::MultiRegionCaptureManager reloaded;
+        reloaded.prepare(44100.0, 1, 64, 1, 1.0);
+        {
+            juce::MemoryInputStream in(blob, false);
+            CHECK(reloaded.deserializeRegions(in));
+        }
+        CHECK(reloaded.getRegionCount() == 3);
+    }
+
+    // M2: Short (<0.5s) targeted region and restored region survive getDirtyRegions(0.5);
+    // short untargeted region is dropped.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        mgr.prepare(8000.0, 1, 64, 60, 1.0);
+        auto blk = makeConstantBlock(1, 1000, 0.25f); // 0.125s < 0.5s
+        CHECK(mgr.armCaptureRange(0, 1000));
+        mgr.processCaptureBlock(blk, true, 0);
+        bool targeted = false;
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(targeted);
+        mgr.drainCapturedChunks(nullptr);
+
+        mgr.armCapture();
+        mgr.processCaptureBlock(blk, true, 8000);
+        mgr.processCaptureBlock(blk, false);
+        CHECK(mgr.finalizeCapture(&targeted));
+        CHECK(!targeted);
+        mgr.drainCapturedChunks(nullptr);
+        CHECK(mgr.getRegionCount() == 2);
+
+        const auto dirty = mgr.getDirtyRegions(0.5);
+        CHECK(dirty.size() == 1);
+        CHECK(dirty[0].startSample == 0);
+        CHECK(mgr.getRegionCount() == 1);
+
+        // Restored short dirty region must also survive getDirtyRegions(0.5).
+        juce::MemoryBlock blob;
+        {
+            juce::MemoryOutputStream out(blob, false);
+            CHECK(mgr.serializeRegions(out));
+        }
+        pitchnet::capture::MultiRegionCaptureManager restored;
+        restored.prepare(8000.0, 1, 64, 60, 1.0);
+        {
+            juce::MemoryInputStream in(blob, false);
+            CHECK(restored.deserializeRegions(in));
+        }
+        CHECK(restored.getDirtyRegions(0.5).size() == 1);
+    }
+
+    // M3: Serialized blob with generation == INT64_MAX must be rejected cleanly.
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        mgr.prepare(8000.0, 1, 64, 60, 1.0);
+        juce::MemoryBlock badGen;
+        {
+            juce::MemoryOutputStream out(badGen, false);
+            out.writeInt(static_cast<int>(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureMagic));
+            out.writeInt(pitchnet::capture::MultiRegionCaptureManager::kMultiRegionCaptureVersion);
+            out.writeInt(1);
+            out.writeInt64(0);
+            out.writeDouble(8000.0);
+            out.writeInt(1);
+            out.writeInt(16);
+            out.writeBool(true);
+            out.writeInt64(std::numeric_limits<juce::int64>::max());
+            out.writeBool(false);
+            out.writeInt(0);
+            for (int i = 0; i < 16; ++i)
+                out.writeFloat(0.1f);
+        }
+        juce::MemoryInputStream in(badGen, false);
+        CHECK(!mgr.deserializeRegions(in));
+        CHECK(mgr.getRegionCount() == 0);
+    }
+
+    // M5: Budget/timeline rejections increment getDroppedBlockCount().
+    {
+        pitchnet::capture::MultiRegionCaptureManager mgr;
+        mgr.prepare(8000.0, 1, 64, 1, 1.0);
+        const auto dropsBefore = mgr.getDroppedBlockCount();
+        CHECK(mgr.ingestRegionAudio(0, makeConstantBlock(1, 8000, 0.2f), 8000.0, false));
+        CHECK(!mgr.ingestRegionAudio(16000, makeConstantBlock(1, 64, 0.2f), 8000.0, false));
+        CHECK(mgr.getDroppedBlockCount() == dropsBefore + 1);
+        const std::int64_t beyond24h = static_cast<std::int64_t>(8000) * 3600 * 24 + 100;
+        CHECK(!mgr.ingestRegionAudio(beyond24h, makeConstantBlock(1, 64, 0.2f), 8000.0, false));
+        CHECK(mgr.getDroppedBlockCount() == dropsBefore + 2);
+    }
+
+    // L5: Direct deserializeRegions() while armed disarms capture and discards stale FIFO chunks.
+    {
+        pitchnet::capture::MultiRegionCaptureManager src;
+        src.prepare(8000.0, 1, 64, 60, 1.0);
+        CHECK(src.ingestRegionAudio(0, makeConstantBlock(1, 128, 0.5f), 8000.0, false));
+        juce::MemoryBlock blob;
+        {
+            juce::MemoryOutputStream out(blob, false);
+            CHECK(src.serializeRegions(out));
+        }
+
+        pitchnet::capture::MultiRegionCaptureManager dst;
+        dst.prepare(8000.0, 1, 64, 60, 1.0);
+        dst.armCapture();
+        dst.processCaptureBlock(makeConstantBlock(1, 256, 0.9f), true, 4000);
+        CHECK(dst.getState() == pitchnet::capture::CaptureState::Capturing);
+        {
+            juce::MemoryInputStream in(blob, false);
+            CHECK(dst.deserializeRegions(in));
+        }
+        CHECK(dst.getState() == pitchnet::capture::CaptureState::Idle);
+        dst.drainCapturedChunks(nullptr);
+        CHECK(dst.getRegionCount() == 1);
+        CHECK(dst.getTotalCapturedSamples() == 128);
+    }
+}
+
 } // namespace
 
 int main()
@@ -705,6 +837,7 @@ int main()
     syncProcessedAudioToleratesOneSampleRoundingMismatch();
     maxTotalCapturedSamplesBudgetRejection();
     currentAndDirtyChecksAndExtremeSampleGuards();
+    round7BudgetSlackShortDropGenBoundsAndDeserializeDisarm();
     std::cout << "MultiRegionCaptureTests passed!\n";
     return 0;
 }

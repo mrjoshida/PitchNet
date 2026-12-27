@@ -32,6 +32,7 @@ struct CaptureRegion
     std::int64_t validSamples = 0;
     juce::AudioBuffer<float> processedAudio;
     bool dirty = true;
+    bool allowShortDrop = false;
     std::uint64_t generation = 1;
 
     std::int64_t numSamples() const noexcept { return validSamples; }
@@ -150,6 +151,14 @@ public:
     {
         return runtimeControl->activePlaybackPtr.load(std::memory_order_acquire) != nullptr;
     }
+    bool hasRetiredSnapshots() const noexcept
+    {
+        return retiredSnapshotCount.load(std::memory_order_acquire) > 0;
+    }
+    bool isTargetedRangeActive() const noexcept
+    {
+        return runtimeControl->targetRangeActive.load(std::memory_order_acquire);
+    }
 
     // Message-thread draining, region storage, and playback snapshot publishing.
     int drainCapturedChunks(std::vector<DrainedChunk>* outChunks = nullptr);
@@ -211,10 +220,13 @@ private:
         int numSamples = 0;
         int numChannels = 0;
         std::uint64_t generation = 0;
+        bool targeted = false;
     };
 
     static constexpr int kDescRingCapacity = 4096;
     static constexpr double kMaxTimelineHours = 24.0;
+    static constexpr std::uint64_t kMaxSafeGeneration =
+        static_cast<std::uint64_t>(std::numeric_limits<juce::int64>::max()) - 1048576ull;
 
     struct AudioRuntimeControl
     {
@@ -266,20 +278,27 @@ private:
         return static_cast<CaptureState>(ctrl & 0x3ull);
     }
     std::uint64_t transitionControlToIdleNextGen() noexcept;
+    std::uint64_t allocateGenerationLocked() noexcept;
     void updateAtomicMetricsLocked() noexcept;
     bool waitForAudioIdle(std::chrono::milliseconds timeout) const noexcept;
 
     bool ingestSamplesLocked(std::int64_t hostStartSample,
                              const juce::AudioBuffer<float>& audio,
                              double sampleRate,
-                             bool markDirty);
+                             bool markDirty,
+                             bool allowShortDrop = false);
     std::int64_t computeTotalSamplesLocked() const noexcept;
     void writeToFifoAudioThread(const juce::AudioBuffer<float>& input,
                                 int srcOffset,
                                 int numSamples,
                                 std::int64_t hostStartSample,
-                                std::uint64_t gen) noexcept;
+                                std::uint64_t gen,
+                                bool targeted) noexcept;
     void drainFifoLocked(std::vector<DrainedChunk>* outChunks, bool discardAll, std::uint64_t expectedGen);
+    static void retainLeakedRuntime(std::shared_ptr<const SparsePlaybackTimeline> current,
+                                    std::vector<std::shared_ptr<const SparsePlaybackTimeline>>& retired,
+                                    std::unique_ptr<AudioRuntimeControl> control);
+    static void sweepLeakedRuntimes();
 
     std::atomic<bool> lastArmWasTargetedRange{false};
     std::atomic<double> captureSampleRateAtomic{44100.0};
@@ -300,10 +319,12 @@ private:
 
     // Lock-free playback snapshot publication with safe deferred reclamation.
     mutable std::mutex publishMutex;
+    std::atomic<bool> preparing{false};
     std::atomic<std::uint64_t> snapshotEpoch{0};
     std::uint64_t publishedSnapshotEpoch = 0;
     std::shared_ptr<const SparsePlaybackTimeline> currentSnapshot;
     std::vector<std::shared_ptr<const SparsePlaybackTimeline>> retiredSnapshots;
+    std::atomic<size_t> retiredSnapshotCount{0};
     std::unique_ptr<AudioRuntimeControl> runtimeControl = std::make_unique<AudioRuntimeControl>();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MultiRegionCaptureManager)

@@ -421,7 +421,8 @@ private:
   void dispatchLiveCaptureUpdate();
   /** Not the audio thread: finish an in-progress take because the host
    *  deactivated the plug-in instead of sending a transport-stopped block. */
-  void finalizeCaptureForHostStop();
+  bool finalizeCaptureForHostStop(bool deferAnalysis = false,
+                                  bool *outTargeted = nullptr);
   /** Audio thread: notify the message thread that a capture finalized. */
   void dispatchFinalizedCapture(bool targetedRange);
 
@@ -566,7 +567,7 @@ private:
   juce::String activeUndoTrackKey;
   MainViewViewportState viewportState;
   std::uintptr_t araAnalysisSourceKey = 0;
-  bool araAnalysisLoading = false;
+  std::atomic<bool> araAnalysisLoading{false};
   bool araAnalysisReady = false;
   double araAnalysisTimelineOffsetSeconds = 0.0;
   std::unique_ptr<Project> araAnalysisProjectSnapshot;
@@ -742,8 +743,10 @@ private:
   int captureDiagLastSecondsBucket = -1;
   bool captureDiagLastHadPosition = true;
   bool captureDiagLastBypassed = false;
-  pitchnet::capture::CaptureState lastCaptureUiState =
-      pitchnet::capture::CaptureState::Idle;
+  std::atomic<pitchnet::capture::CaptureState> lastCaptureUiState{
+      pitchnet::capture::CaptureState::Idle};
+  std::atomic<bool> pendingRecordingUiStatus{false};
+  std::atomic<bool> pendingDisarmUi{false};
   struct LiveCaptureUiState {
     std::atomic<bool> pending{false};
     std::atomic<int> latestSamples{0};
@@ -753,7 +756,7 @@ private:
   };
   std::shared_ptr<LiveCaptureUiState> liveCaptureUiState =
       std::make_shared<LiveCaptureUiState>();
-  double captureTimelineOffsetSeconds = 0.0;
+  std::atomic<double> captureTimelineOffsetSeconds{0.0};
   static constexpr int MAX_CAPTURE_SECONDS = 300; // 5 minutes max
 
   // Non-ARA edit preview. Written from the message thread, consumed on the
